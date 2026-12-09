@@ -39,6 +39,7 @@ import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
@@ -51,6 +52,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -60,6 +62,7 @@ import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -1217,5 +1220,48 @@ class SecretManagerTest {
         keptLabelRequest.setVersionStage(LATEST_LABEL);
         assertArrayEquals(SECRET_VALUE_BINARY_2,
                 sm.getSecret(keptLabelRequest).getSecretValue().getSecretBinary());
+    }
+
+    @Test
+    void GIVEN_secret_manager_WHEN_constructed_THEN_both_cache_maps_are_concurrent() throws Exception {
+        // Asserts the map type directly. A thread race test here could not fail: getSecret catches a 404 and
+        // refetches from the mocked cloud client, so a torn or lost read is repaired before any assertion sees it.
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        for (String fieldName : Arrays.asList("cache", "nameToArnMap")) {
+            Field field = SecretManager.class.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            assertTrue(field.get(sm) instanceof ConcurrentMap, fieldName + " must be a ConcurrentMap");
+        }
+    }
+
+    @Test
+    void GIVEN_stored_secret_missing_arn_or_name_WHEN_cache_reloaded_THEN_records_skipped_and_others_load()
+            throws Exception {
+        // A record whose "name" or "arn" property is absent from the store deserializes with a null field: Lombok's
+        // @NonNull only guards the setter, which Jackson never calls for an absent property. The no-args constructor
+        // reproduces that state. A null cache key would be rejected by the map, so the record has to be skipped.
+        AWSSecretResponse noName = new AWSSecretResponse();
+        noName.setArn(ARN_1);
+        noName.setVersionId(SECRET_VERSION_1);
+        noName.setVersionStages(Collections.singletonList(LATEST_LABEL));
+        noName.setCreatedDate(SECRET_DATE_1.toEpochMilli());
+        noName.setEncryptedSecretString(ENCRYPTED_SECRET_1);
+        AWSSecretResponse noArn = new AWSSecretResponse();
+        noArn.setName(SECRET_NAME_1);
+        noArn.setVersionId(SECRET_VERSION_1);
+        noArn.setVersionStages(Collections.singletonList(LATEST_LABEL));
+        noArn.setCreatedDate(SECRET_DATE_1.toEpochMilli());
+        noArn.setEncryptedSecretString(ENCRYPTED_SECRET_1);
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(Arrays.asList(noName, noArn, loadMockDaoSecretB())).build());
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        assertDoesNotThrow(sm::reloadCache);
+
+        // The well formed record either side of them still loads
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(SECRET_NAME_2);
+        assertEquals(SECRET_VERSION_2, sm.getSecret(request).getVersionId());
     }
 }

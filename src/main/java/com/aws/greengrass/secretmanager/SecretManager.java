@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -61,9 +62,10 @@ public class SecretManager {
     private static final String secretNotConfiguredErr = "Secret not configured ";
     private static final String IPC_REQUEST_REFRESH_FIELD = "refresh";
     private final Logger logger = LogManager.getLogger(SecretManager.class);
-    // Cache which holds aws secrets result
-    private final Map<String, GetSecretValueResponse> cache = new HashMap<>();
-    private final Map<String, String> nameToArnMap = new HashMap<>();
+    // Cache which holds aws secrets result. Concurrent because reads do not take cacheLockObject, so a plain
+    // HashMap could be read while a writer is restructuring it
+    private final Map<String, GetSecretValueResponse> cache = new ConcurrentHashMap<>();
+    private final Map<String, String> nameToArnMap = new ConcurrentHashMap<>();
 
     private final AWSSecretClient secretClient;
     private final SecretStore<SecretDocument, AWSSecretResponse> secretStore;
@@ -282,6 +284,12 @@ public class SecretManager {
     * arn1L2 -> secret4
     */
     private void loadCache(AWSSecretResponse awsSecretResponse) {
+        // Either field missing would be a null key, which a concurrent map rejects
+        if (Utils.isEmpty(awsSecretResponse.getArn()) || Utils.isEmpty(awsSecretResponse.getName())) {
+            logger.atWarn("skip-malformed-stored-secret").kv("arn", awsSecretResponse.getArn())
+                    .kv("name", awsSecretResponse.getName()).log("Skipping stored secret with no arn or name");
+            return;
+        }
         synchronized (cacheLockObject) {
             nameToArnMap.put(awsSecretResponse.getName(), awsSecretResponse.getArn());
             GetSecretValueResponse decryptedResponse;
@@ -324,8 +332,11 @@ public class SecretManager {
             Always update the in-memory cache as saving to disk may fail due to a slow TPM but that should not fail
             a get secret IPC request
              */
-            this.nameToArnMap.put(response.name(), response.arn());
-            this.putSecretInCache(response);
+            // Under the lock so the keys one secret spans publish as a group, and so this cannot race an eviction
+            synchronized (cacheLockObject) {
+                this.nameToArnMap.put(response.name(), response.arn());
+                this.putSecretInCache(response);
+            }
         } catch (SecretManagerException e) {
             logger.atError().kv("secret", arn).kv("versionStage", versionStage).cause(e)
                     .log("Unable to refresh secret from cloud. Local store will not be updated");
@@ -359,29 +370,33 @@ public class SecretManager {
      */
     private GetSecretValueResponse getSecretFromCache(String secretId, String arn, String versionId,
                                                       String versionStage) throws GetSecretException {
+        // Single lookup per key: a concurrent eviction must surface as a 404, never as a null
         if (!Utils.isEmpty(versionId)) {
-            if (!isSecretPresentInCache(arn + versionId)) {
+            GetSecretValueResponse secret = cache.get(arn + versionId);
+            if (secret == null) {
                 String errorStr = "Version Id " + versionId + " not found for secret " + secretId;
                 logger.atDebug().kv("secretId", secretId).log(errorStr);
                 throw new GetSecretException(404, errorStr);
             }
-            return cache.get(arn + versionId);
+            return secret;
         }
 
         if (!Utils.isEmpty(versionStage)) {
-            if (!isSecretPresentInCache(arn + versionStage)) {
+            GetSecretValueResponse secret = cache.get(arn + versionStage);
+            if (secret == null) {
                 String errorStr = "Version stage " + versionStage + " not found for secret " + secretId;
                 logger.atDebug().kv("secretId", secretId).log(errorStr);
                 throw new GetSecretException(404, errorStr);
             }
-            return cache.get(arn + versionStage);
+            return secret;
         }
         // If none of the label and version are specified then return LATEST_LABEL
-        if (!isSecretPresentInCache((arn + LATEST_LABEL))) {
+        GetSecretValueResponse secret = cache.get(arn + LATEST_LABEL);
+        if (secret == null) {
             logger.atDebug().kv("secretId", secretId).log(secretNotFoundErr);
             throw new GetSecretException(404, secretNotFoundErr + secretId);
         }
-        return cache.get(arn + LATEST_LABEL);
+        return secret;
     }
 
     // Cache first, then the local store
