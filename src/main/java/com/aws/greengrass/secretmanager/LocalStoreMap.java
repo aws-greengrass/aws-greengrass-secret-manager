@@ -167,29 +167,34 @@ public class LocalStoreMap {
      * @throws SecretCryptoException when encryption fails
      */
     public boolean updateWithSecret(GetSecretValueResponse result, List<SecretConfiguration> secretConfiguration) {
-        Labels labels = secrets.get(result.arn());
-        boolean isSecretInStore = labels != null && labels.responseMap != null;
-        // If the downloaded secret doesn't exist in the store, then update the store with that secret
-        // If a secret exists in the store but is different from the downloaded secret, then update the store
-        HashSet<String> downloadedLabels = new HashSet<>(result.versionStages());
-        HashSet<String> existingLabels = isSecretInStore ? new HashSet<>(labels.responseMap.keySet()) : new HashSet<>();
-        boolean shouldUpdateSecretInStore =
-                !isSecretInStore || !downloadedLabels.equals(existingLabels) || downloadedLabels.stream()
-                        .anyMatch((label) -> {
-                            AWSSecretResponse response = labels.responseMap.get(label);
-                            // For each label of the downloaded secret, compare it secret version with the secret
-                            // version of the existing labels in the local store.
-                            return response == null || !response.getVersionId().equals(result.versionId());
-                        });
-        if (shouldUpdateSecretInStore) {
-            try {
-                AWSSecretResponse secretResponse = encryptAWSResponse(result);
-                return updateWithSecret(secretResponse, secretConfiguration);
-            } catch (SecretCryptoException e) {
-                logger.atWarn().setCause(e).log("Unable to encrypt secret, skip saving to disk");
+        // Reached from the sync tick and from an IPC get-secret at the same time, so the reads below need the same
+        // lock the writers take. Held across the encrypt too, which only ever blocks another writer.
+        synchronized (localStoreLockObject) {
+            Labels labels = secrets.get(result.arn());
+            boolean isSecretInStore = labels != null && labels.responseMap != null;
+            // If the downloaded secret doesn't exist in the store, then update the store with that secret
+            // If a secret exists in the store but is different from the downloaded secret, then update the store
+            HashSet<String> downloadedLabels = new HashSet<>(result.versionStages());
+            HashSet<String> existingLabels =
+                    isSecretInStore ? new HashSet<>(labels.responseMap.keySet()) : new HashSet<>();
+            boolean shouldUpdateSecretInStore =
+                    !isSecretInStore || !downloadedLabels.equals(existingLabels) || downloadedLabels.stream()
+                            .anyMatch((label) -> {
+                                AWSSecretResponse response = labels.responseMap.get(label);
+                                // For each label of the downloaded secret, compare it secret version with the secret
+                                // version of the existing labels in the local store.
+                                return response == null || !response.getVersionId().equals(result.versionId());
+                            });
+            if (shouldUpdateSecretInStore) {
+                try {
+                    AWSSecretResponse secretResponse = encryptAWSResponse(result);
+                    return updateWithSecret(secretResponse, secretConfiguration);
+                } catch (SecretCryptoException e) {
+                    logger.atWarn().setCause(e).log("Unable to encrypt secret, skip saving to disk");
+                }
             }
+            return false;
         }
-        return false;
     }
 
     private boolean updateWithSecret(AWSSecretResponse secretResponse, List<SecretConfiguration> secretConfiguration) {
