@@ -8,7 +8,6 @@ package com.aws.greengrass.secretmanager;
 import com.aws.greengrass.config.Topic;
 import com.aws.greengrass.logging.api.Logger;
 import com.aws.greengrass.logging.impl.LogManager;
-import com.aws.greengrass.secretmanager.exception.FileSecretStoreException;
 import com.aws.greengrass.secretmanager.exception.SecretCryptoException;
 import com.aws.greengrass.secretmanager.exception.SecretManagerException;
 import com.aws.greengrass.secretmanager.exception.v1.GetSecretException;
@@ -41,6 +40,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
@@ -137,8 +137,8 @@ public class SecretManager {
     /**
      * When the component is installed, it firsts cleans up/syncs the existing local secrets as per the component
      * configuration. It then tries to download latest secret from cloud for each configured secret-label. It then
-     * updates the local store with that secret and refreshes the cache.
-     * @throws RuntimeException secret manager exceptions
+     * updates the local store with that secret and refreshes the cache. A secret that cannot be downloaded is
+     * logged and skipped, so one unreachable secret does not stop the rest.
      */
     public void syncFromCloud() {
         synchronized (syncFromCloudLockObject) {
@@ -151,19 +151,7 @@ public class SecretManager {
                     || !toArnLabelMap(latestConfig).equals(toArnLabelMap(this.secretConfiguration))) {
                 this.secretConfiguration = latestConfig;
                 localStoreMap.syncWithConfig(this.secretConfiguration);
-                try {
-                    reloadCache();
-                } catch (SecretManagerException e) {
-                    if (e.getCause() instanceof FileSecretStoreException) {
-                        // Happens when the local store is corrupted. Local secret cache is cleared by the time this
-                        // exception is thrown as it is no longer valid. New secrets will be downloaded as needed. So,
-                        // just log and proceed.
-                        logger.atError().log("Exception occurred while updating the local secret cache.");
-                    } else {
-                        // Should never happen. Throw any unexpected exceptions.
-                        throw new RuntimeException(e);
-                    }
-                }
+                evictUnconfiguredFromCache(this.secretConfiguration);
             }
 
             for (SecretConfiguration configuredSecret : this.secretConfiguration) {
@@ -181,9 +169,8 @@ public class SecretManager {
     }
 
     /**
-     * Load secrets into cache from the local store. This method can be called from several threads 1. Service thread
-     * during start up 2. IPC thread when refresh is set to true. 3. Secret manager config subscription thread -
-     * syncFromCloud 4. scheduler thread that periodically refreshes secrets - syncFromCloud
+     * Clear the cache and load every secret in the local store into it. Called only from the service thread during
+     * startup; a configuration change reconciles the cache instead, and a cache miss loads one secret on demand.
      *
      * @throws SecretManagerException when there are issues reading from disk
      */
@@ -203,14 +190,16 @@ public class SecretManager {
      * touched, so existing cache entries for other secrets are preserved (no full clear).
      *
      * @param arn arn of the secret to load
+     * @return true when the store held at least one record for this arn, whether or not it decrypted
      * @throws SecretManagerException secret manager exception
      */
-    private void loadSecretFromLocalStore(String arn) throws SecretManagerException {
+    private boolean loadSecretFromLocalStore(String arn) throws SecretManagerException {
         synchronized (cacheLockObject) {
             List<AWSSecretResponse> secrets = secretStore.getAll().getSecrets();
             if (Utils.isEmpty(secrets) || Utils.isEmpty(arn)) {
-                return;
+                return false;
             }
+            boolean loaded = false;
             for (AWSSecretResponse secretResult : secrets) {
                 if (!isArnMatch(secretResult.getArn(), arn)) {
                     continue;
@@ -218,7 +207,9 @@ public class SecretManager {
                 // Do not break: a single arn can have multiple stored records (one per label/version),
                 // and all of them must be loaded so every cache key for the secret is populated.
                 loadCache(secretResult);
+                loaded = true;
             }
+            return loaded;
         }
     }
 
@@ -252,12 +243,43 @@ public class SecretManager {
     }
 
     /*
+     * Drops only, so anything newly configured is decrypted lazily on first read. A label the configuration no
+     * longer lists loses its key, a version no configured label resolves to loses its version id key, and an arn
+     * gone entirely loses its name mapping. Which version a label resolves to is read back from the cache rather
+     * than from the stages this response carried, because a label can have moved to a newer version since.
+     */
+    private void evictUnconfiguredFromCache(List<SecretConfiguration> config) {
+        synchronized (cacheLockObject) {
+            Map<String, Set<String>> configuredArnToLabels = toArnLabelMap(config);
+            // values() repeats each response under several keys, so dedupe
+            for (GetSecretValueResponse secret : new HashSet<>(cache.values())) {
+                Set<String> configuredLabels = configuredArnToLabels.entrySet().stream()
+                        .filter((entry) -> isArnMatch(secret.arn(), entry.getKey()))
+                        .flatMap((entry) -> entry.getValue().stream()).collect(Collectors.toSet());
+                secret.versionStages().stream().filter((label) -> !configuredLabels.contains(label))
+                        .forEach((label) -> cache.remove(secret.arn() + label));
+                if (configuredLabels.stream().noneMatch((label) -> {
+                    GetSecretValueResponse atLabel = cache.get(secret.arn() + label);
+                    return atLabel != null && Objects.equals(atLabel.versionId(), secret.versionId());
+                })) {
+                    cache.remove(secret.arn() + secret.versionId());
+                    cache.remove(secret.arn(), secret);
+                }
+                if (configuredLabels.isEmpty()) {
+                    logger.atDebug("evict-local-secret").kv("secret", secret.arn()).log();
+                    nameToArnMap.values().removeIf((arn) -> arn.equals(secret.arn()));
+                }
+            }
+        }
+    }
+
+    /*
     * Cache holds multiple references of the secret with different keys for fast lookup
-    * Secret with arn1, version V1, labels as L1 and L2 is loaded as 4 entries
+    * Keys are concatenated with no separator. Secret with arn1, version V1, labels L1 and L2 is 4 entries:
     * arn1 -> secret1
-    * arn1:v1 -> secret2
-    * arn1:l1 -> secret3
-    * arn1:l2 -> secret4
+    * arn1V1 -> secret2
+    * arn1L1 -> secret3
+    * arn1L2 -> secret4
     */
     private void loadCache(AWSSecretResponse awsSecretResponse) {
         synchronized (cacheLockObject) {
@@ -271,7 +293,8 @@ public class SecretManager {
                         + "skip loading in cache");
                 return;
             }
-            putSecretInCache(decryptedResponse.arn(), decryptedResponse.versionId(), decryptedResponse);
+            // Never over a fresher cached entry
+            putSecretInCacheIfAbsent(decryptedResponse.arn(), decryptedResponse.versionId(), decryptedResponse);
         }
     }
 
@@ -321,12 +344,25 @@ public class SecretManager {
         putSecretInCache(secret.arn(), secret.versionId(), secret);
     }
 
+    // Fills gaps, never replaces
+    private void putSecretInCacheIfAbsent(String secretArn, String versionId, GetSecretValueResponse secret) {
+        cache.putIfAbsent(secretArn, secret);
+        cache.putIfAbsent(secretArn + versionId, secret);
+        for (String label : secret.versionStages()) {
+            cache.putIfAbsent(secretArn + label, secret);
+        }
+    }
+
+    /*
+     * Debug, not error: a miss here is a normal step on the way to the local store or to cloud, so a request that
+     * then succeeds would otherwise log an error first. The IPC layer logs at error if the request really fails.
+     */
     private GetSecretValueResponse getSecretFromCache(String secretId, String arn, String versionId,
                                                       String versionStage) throws GetSecretException {
         if (!Utils.isEmpty(versionId)) {
             if (!isSecretPresentInCache(arn + versionId)) {
                 String errorStr = "Version Id " + versionId + " not found for secret " + secretId;
-                logger.atError().kv("secretId", secretId).log(errorStr);
+                logger.atDebug().kv("secretId", secretId).log(errorStr);
                 throw new GetSecretException(404, errorStr);
             }
             return cache.get(arn + versionId);
@@ -335,17 +371,37 @@ public class SecretManager {
         if (!Utils.isEmpty(versionStage)) {
             if (!isSecretPresentInCache(arn + versionStage)) {
                 String errorStr = "Version stage " + versionStage + " not found for secret " + secretId;
-                logger.atError().kv("secretId", secretId).log(errorStr);
+                logger.atDebug().kv("secretId", secretId).log(errorStr);
                 throw new GetSecretException(404, errorStr);
             }
             return cache.get(arn + versionStage);
         }
         // If none of the label and version are specified then return LATEST_LABEL
         if (!isSecretPresentInCache((arn + LATEST_LABEL))) {
-            logger.atError().kv("secretId", secretId).log(secretNotFoundErr);
+            logger.atDebug().kv("secretId", secretId).log(secretNotFoundErr);
             throw new GetSecretException(404, secretNotFoundErr + secretId);
         }
         return cache.get(arn + LATEST_LABEL);
+    }
+
+    // Cache first, then the local store
+    private GetSecretValueResponse getSecretFromCacheOrLocalStore(String secretId, String arn, String versionId,
+                                                                  String versionStage) throws GetSecretException {
+        try {
+            return getSecretFromCache(secretId, arn, versionId, versionStage);
+        } catch (GetSecretException e) {
+            try {
+                if (!loadSecretFromLocalStore(arn)) {
+                    // Nothing on disk either
+                    throw e;
+                }
+            } catch (SecretManagerException storeException) {
+                logger.atWarn().kv("secretId", secretId).setCause(storeException)
+                        .log("Unable to load secret from the local store");
+                throw e;
+            }
+            return getSecretFromCache(secretId, arn, versionId, versionStage);
+        }
     }
 
     private GetSecretValueResponse getSecret(String secretId, String versionId, String versionStage,
@@ -370,10 +426,10 @@ public class SecretManager {
             if (refreshSecret && Utils.isEmpty(versionId)) {
                 refreshSecretFromCloud(arn, versionStage);
             }
-            return getSecretFromCache(secretId, arn, versionId, versionStage);
+            return getSecretFromCacheOrLocalStore(secretId, arn, versionId, versionStage);
         } catch (GetSecretException ex) {
             if (ex.getStatus() == 404 && Utils.isEmpty(versionId)) {
-                // If secret is not found in the cache, then try to fetch latest one from the cloud
+                // Neither the cache nor the local store holds this secret, so go to cloud for it
                 logger.atDebug().kv("secretId", secretId).kv("label", versionStage).kv("version", versionId)
                         .log("Secret not found on disk. Trying to fetch from cloud");
                 refreshSecretFromCloud(arn, versionStage);
@@ -398,8 +454,7 @@ public class SecretManager {
     }
 
     /**
-     * Get a secret for IPC. Secrets are stored in memory and only loaded from disk on reload or when synced from
-     * cloud.
+     * Get a secret for IPC, from the in-memory cache, else the local store, else cloud.
      * @param request IPC request from kernel to get secret
      * @return secret IPC response containing secret and metadata
      * @throws GetSecretException when there is any issue accessing secret

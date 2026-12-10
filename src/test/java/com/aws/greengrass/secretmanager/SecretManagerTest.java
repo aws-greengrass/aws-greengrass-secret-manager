@@ -669,31 +669,17 @@ class SecretManagerTest {
     }
 
     @Test
-    void GIVEN_secret_manager_WHEN_network_error_and_new_secret_THEN_throws(ExtensionContext context) throws Exception {
-        ignoreExceptionOfType(context, SecretManagerException.class);
-        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(Collections.singletonList(loadMockDaoSecretA())).build());
-        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
-        SecretConfiguration secret1 = SecretConfiguration.builder().arn(ARN_1).build();
-        Configuration config = new Configuration(new Context());
-        config.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
-                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC).withValueChecked(Collections.singletonList(secret1));
-        doReturn(config).when(mockKernelClient).getConfig();
-        when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
-        sm.syncFromCloud();
-        verify(mockDao, times(0)).saveAll(any());
-    }
-
-    @Test
-    void GIVEN_secret_manager_WHEN_network_error_and_existing_secret_THEN_not_throw(ExtensionContext context) throws Exception {
+    void GIVEN_secret_manager_WHEN_network_error_THEN_local_store_is_not_updated(ExtensionContext context)
+            throws Exception {
         ignoreExceptionOfType(context, SecretManagerException.class);
         loadMockSecrets();
-        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(Collections.singletonList(loadMockDaoSecretA())).build());
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(Collections.singletonList(loadMockDaoSecretA())).build());
+        when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
 
         SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
-
-        // Secret is in Dao, IOException is ignored and secret is loaded from local
-        when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
         sm.syncFromCloud();
+
         verify(mockDao, times(0)).saveAll(any());
     }
 
@@ -744,7 +730,6 @@ class SecretManagerTest {
         ignoreExceptionOfType(context, SecretManagerException.class);
         // GIVEN a mock LocalStoreMap so we can count syncWithConfig (the store+cache reconcile) invocations
         LocalStoreMap mockLocalStoreMap = mock(LocalStoreMap.class);
-        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
         when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
 
         SecretConfiguration secret = SecretConfiguration.builder().arn(ARN_1).build();
@@ -780,12 +765,10 @@ class SecretManagerTest {
     void GIVEN_secret_manager_WHEN_load_from_disk_fails_THEN_throws(ExtensionContext context) throws Exception {
         ignoreExceptionOfType(context, SecretManagerException.class);
 
-        loadMockSecrets();
         doThrow(SecretManagerException.class).when(mockDao).getAll();
 
         SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
         assertThrows(SecretManagerException.class, sm::reloadCache);
-        assertThrows(RuntimeException.class, sm::syncFromCloud);
     }
 
     @Test
@@ -994,5 +977,245 @@ class SecretManagerTest {
         assertEquals(PARTIAL_ARN, arn);
         verify(mockLocalStoreMap, times(1)).decrypt(argThat(r -> r != null && ARN_1.equals(r.getArn())));
         verify(mockLocalStoreMap, never()).decrypt(argThat(r -> r != null && ARN_2.equals(r.getArn())));
+    }
+
+    @Test
+    void GIVEN_label_on_disk_but_not_in_cache_WHEN_get_by_label_THEN_served_from_disk_without_cloud_call(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        // Label2 configured, so cloud would be asked
+        configureSecret2WithBothLabels();
+        // Fresh records: the code mutates versionStages
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder()
+                .secrets(Arrays.asList(diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1),
+                        diskRecord(SECRET_LABEL_2, SECRET_VERSION_3, SECRET_VALUE_BINARY_3))).build());
+        when(mockAWSSecretClient.getSecret(
+                software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest.builder()
+                        .secretId(ARN_2).versionStage(LATEST_LABEL).build()))
+                .thenReturn(getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2, null, SECRET_VALUE_BINARY_2,
+                        SECRET_VERSION_2, Collections.singletonList(LATEST_LABEL)));
+        when(mockAWSSecretClient.getSecret(
+                software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest.builder()
+                        .secretId(ARN_2).versionStage(SECRET_LABEL_2).build()))
+                .thenThrow(SecretManagerException.class);
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.syncFromCloud();
+        reset(mockAWSSecretClient);
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+        request.setVersionStage(SECRET_LABEL_2);
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = sm.getSecret(request);
+
+        assertArrayEquals(SECRET_VALUE_BINARY_3, response.getSecretValue().getSecretBinary());
+        assertEquals(SECRET_VERSION_3, response.getVersionId());
+        verify(mockAWSSecretClient, never()).getSecret(any());
+
+        // AWSCURRENT must not roll back
+        request.setVersionStage(LATEST_LABEL);
+        response = sm.getSecret(request);
+        assertArrayEquals(SECRET_VALUE_BINARY_2, response.getSecretValue().getSecretBinary());
+        assertEquals(SECRET_VERSION_2, response.getVersionId());
+    }
+
+    private void configureSecret2WithBothLabels() throws Exception {
+        configureSecret2(Arrays.asList(LATEST_LABEL, SECRET_LABEL_2));
+    }
+
+    private void configureSecret2(List<String> labels) throws Exception {
+        SecretConfiguration secret = SecretConfiguration.builder().arn(ARN_2).labels(labels).build();
+        Configuration config = new Configuration(new Context());
+        config.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC)
+                .withValueChecked(new ArrayList<>(Collections.singletonList(secret)));
+        lenient().doReturn(config).when(mockKernelClient).getConfig();
+    }
+
+    @Test
+    void GIVEN_label_removed_from_configuration_WHEN_get_by_its_version_id_THEN_not_found(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        ignoreExceptionOfType(context, GetSecretException.class);
+        configureSecret2WithBothLabels();
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder()
+                .secrets(Arrays.asList(diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1),
+                        diskRecord(SECRET_LABEL_2, SECRET_VERSION_3, SECRET_VALUE_BINARY_3))).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.reloadCache();
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+        request.setVersionId(SECRET_VERSION_3);
+        assertEquals(SECRET_VERSION_3, sm.getSecret(request).getVersionId());
+
+        // Label2 deconfigured, so its version leaves disk
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1))).build());
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2,
+                null, SECRET_VALUE_BINARY_2, SECRET_VERSION_2, Collections.singletonList(LATEST_LABEL)));
+        sm.syncFromCloud();
+
+        GetSecretException e = assertThrows(GetSecretException.class, () -> sm.getSecret(request));
+        assertEquals(404, e.getStatus());
+    }
+
+    private AWSSecretResponse diskRecord(String label, String versionId, byte[] value) throws Exception {
+        return AWSSecretResponse.builder().name(SECRET_NAME_2).arn(ARN_2)
+                .createdDate(SECRET_DATE_2.toEpochMilli())
+                .encryptedSecretBinary(Base64.getEncoder().encodeToString(crypter.encrypt(value, ARN_2)))
+                .versionStages(Collections.singletonList(label)).versionId(versionId).build();
+    }
+
+    @Test
+    void GIVEN_cached_secret_WHEN_removed_from_configuration_THEN_evicted_from_cache(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        List<AWSSecretResponse> storedSecrets = new ArrayList<>();
+        storedSecrets.add(loadMockDaoSecretAWithSecretString());
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(storedSecrets).build());
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_1);
+        assertEquals(SECRET_VALUE_1, sm.getSecret(request).getSecretValue().getSecretString());
+
+        Configuration emptyConfig = new Configuration(new Context());
+        emptyConfig.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC).withValueChecked(new ArrayList<>());
+        doReturn(emptyConfig).when(mockKernelClient).getConfig();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        when(mockAWSSecretClient.getSecret(any())).thenThrow(new SecretManagerException("offline"));
+        sm.syncFromCloud();
+
+        GetSecretException e = assertThrows(GetSecretException.class, () -> sm.getSecret(request));
+        assertEquals(404, e.getStatus());
+    }
+
+    @Test
+    void GIVEN_label_moved_off_a_version_WHEN_that_label_is_deconfigured_THEN_version_id_not_found(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        ignoreExceptionOfType(context, GetSecretException.class);
+        // GIVEN one version carrying both labels, so the cached response claims AWSCURRENT as well as Label2
+        configureSecret2WithBothLabels();
+        AWSSecretResponse bothLabels = AWSSecretResponse.builder().name(SECRET_NAME_2).arn(ARN_2)
+                .createdDate(SECRET_DATE_2.toEpochMilli())
+                .encryptedSecretBinary(Base64.getEncoder().encodeToString(crypter.encrypt(SECRET_VALUE_BINARY_1, ARN_2)))
+                .versionStages(Arrays.asList(LATEST_LABEL, SECRET_LABEL_2)).versionId(SECRET_VERSION_1).build();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(Collections.singletonList(bothLabels)).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.reloadCache();
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest byVersion1 =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        byVersion1.setSecretId(ARN_2);
+        byVersion1.setVersionId(SECRET_VERSION_1);
+        assertEquals(SECRET_VERSION_1, sm.getSecret(byVersion1).getVersionId());
+
+        // WHEN AWSCURRENT moves to a new version and downloads, while the Label2 refresh keeps failing, the cached
+        // version 1 is left still claiming AWSCURRENT even though AWSCURRENT now resolves to version 2
+        when(mockAWSSecretClient.getSecret(any())).thenAnswer((i) -> {
+            software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest req = i.getArgument(0);
+            if (SECRET_LABEL_2.equals(req.versionStage())) {
+                throw new SecretManagerException("Label2 unavailable");
+            }
+            return getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2, null, SECRET_VALUE_BINARY_2,
+                    SECRET_VERSION_2, Collections.singletonList(LATEST_LABEL));
+        });
+        sm.syncFromCloud();
+
+        // AND Label2 is then removed from the configuration, so version 1 leaves disk
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_2, SECRET_VALUE_BINARY_2))).build());
+        sm.syncFromCloud();
+
+        // THEN version 1 is no longer served, because no configured label resolves to it any more
+        GetSecretException e = assertThrows(GetSecretException.class, () -> sm.getSecret(byVersion1));
+        assertEquals(404, e.getStatus());
+
+        // AND the version AWSCURRENT does resolve to is still served
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest current =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        current.setSecretId(ARN_2);
+        assertEquals(SECRET_VERSION_2, sm.getSecret(current).getVersionId());
+    }
+
+    @Test
+    void GIVEN_version_held_by_a_configured_label_WHEN_another_label_is_deconfigured_THEN_version_id_still_found(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        // GIVEN Label3 configured alongside AWSCURRENT and Label2, with nothing cached under Label3
+        configureSecret2(Arrays.asList(LATEST_LABEL, SECRET_LABEL_2, "Label3"));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder()
+                .secrets(Arrays.asList(diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1),
+                        diskRecord(SECRET_LABEL_2, SECRET_VERSION_3, SECRET_VALUE_BINARY_3))).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.reloadCache();
+
+        // WHEN Label3 is dropped, which reconciles the cache without touching what Label2 points at
+        configureSecret2(Arrays.asList(LATEST_LABEL, SECRET_LABEL_2));
+        when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
+        sm.syncFromCloud();
+
+        // THEN the version Label2 still resolves to is not evicted
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest byVersion3 =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        byVersion3.setSecretId(ARN_2);
+        byVersion3.setVersionId(SECRET_VERSION_3);
+        assertEquals(SECRET_VERSION_3, sm.getSecret(byVersion3).getVersionId());
+    }
+
+    @Test
+    void GIVEN_cached_secret_WHEN_label_removed_from_configuration_THEN_only_that_label_is_evicted(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        SecretConfiguration bothLabels = SecretConfiguration.builder().arn(ARN_2)
+                .labels(Arrays.asList(LATEST_LABEL, SECRET_LABEL_2)).build();
+        Configuration config = new Configuration(new Context());
+        config.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC)
+                .withValueChecked(Collections.singletonList(bothLabels));
+        doReturn(config).when(mockKernelClient).getConfig();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecretB());
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.syncFromCloud();
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest removedLabelRequest =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        removedLabelRequest.setSecretId(ARN_2);
+        removedLabelRequest.setVersionStage(SECRET_LABEL_2);
+        assertArrayEquals(SECRET_VALUE_BINARY_2,
+                sm.getSecret(removedLabelRequest).getSecretValue().getSecretBinary());
+
+        // Cloud unavailable, store empty
+        SecretConfiguration oneLabel = SecretConfiguration.builder().arn(ARN_2)
+                .labels(Collections.singletonList(LATEST_LABEL)).build();
+        Configuration newConfig = new Configuration(new Context());
+        newConfig.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC)
+                .withValueChecked(Collections.singletonList(oneLabel));
+        doReturn(newConfig).when(mockKernelClient).getConfig();
+        reset(mockAWSSecretClient);
+        when(mockAWSSecretClient.getSecret(any())).thenThrow(new SecretManagerException("offline"));
+        sm.syncFromCloud();
+
+        GetSecretException e = assertThrows(GetSecretException.class, () -> sm.getSecret(removedLabelRequest));
+        assertEquals(404, e.getStatus());
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest keptLabelRequest =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        keptLabelRequest.setSecretId(ARN_2);
+        keptLabelRequest.setVersionStage(LATEST_LABEL);
+        assertArrayEquals(SECRET_VALUE_BINARY_2,
+                sm.getSecret(keptLabelRequest).getSecretValue().getSecretBinary());
     }
 }

@@ -11,7 +11,6 @@ import com.aws.greengrass.integrationtests.BaseITCase;
 import com.aws.greengrass.integrationtests.ipc.IPCTestUtils;
 import com.aws.greengrass.lifecyclemanager.GreengrassService;
 import com.aws.greengrass.lifecyclemanager.Kernel;
-import com.aws.greengrass.logging.impl.config.LogConfig;
 import com.aws.greengrass.secretmanager.exception.SecretCryptoException;
 import com.aws.greengrass.secretmanager.exception.SecretManagerException;
 import com.aws.greengrass.secretmanager.exception.v1.GetSecretException;
@@ -29,7 +28,6 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.slf4j.event.Level;
 import software.amazon.awssdk.aws.greengrass.GreengrassCoreIPCClientV2;
 import software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse;
 import software.amazon.awssdk.aws.greengrass.model.ResourceNotFoundError;
@@ -42,15 +40,16 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
 import static com.aws.greengrass.deployment.DeviceConfiguration.DEVICE_PARAM_PRIVATE_KEY_PATH;
 import static com.aws.greengrass.deployment.DeviceConfiguration.SYSTEM_NAMESPACE_KEY;
-import static com.aws.greengrass.secretmanager.SecretManagerService.CLOUD_REQUEST_QUEUE_SIZE_TOPIC;
-import static com.aws.greengrass.secretmanager.SecretManagerService.PERFORMANCE_TOPIC;
 import static com.aws.greengrass.secretmanager.TestUtil.ignoreErrors;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionOfType;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -59,9 +58,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
 @ExtendWith({MockitoExtension.class, GGExtension.class})
 public class SecretManagerServiceIntegTest extends BaseITCase {
@@ -368,58 +370,81 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
     }
 
     @Test
-    void GIVEN_secret_service_with_invalid_cloud_queue_size_WHEN_ipc_request_THEN_use_default_size() throws Exception {
-        LogConfig.getRootLogConfig().setLevel(Level.DEBUG);
-        startKernelWithConfig("config.yaml", State.RUNNING);
+    void GIVEN_secret_service_with_invalid_cloud_queue_size_WHEN_ipc_request_THEN_request_is_served() throws Exception {
+        // Queue size 0 must fall back to the default, or the pool cannot be built and install fails
+        startKernelWithConfig("config_invalid_queue_size.yaml", State.RUNNING);
         String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
-        int noOfCloudCalls = 130;
-        kernel.getConfig().lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME,
-                CONFIGURATION_CONFIG_KEY, PERFORMANCE_TOPIC).lookup(CLOUD_REQUEST_QUEUE_SIZE_TOPIC).withValue(0);
-        CountDownLatch responseLatch = new CountDownLatch(noOfCloudCalls);
-        lenient().doAnswer((i)-> {
-            responseLatch.countDown();
-            return software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
-                            .name("Secret1").arn(arn).secretString("updatedSecretValue").versionId("updatedVersionId")
-                            .versionStages("new").createdDate(Instant.now().minusSeconds(1000000)).build();
-                })
-                .when(secretClient).getSecret(GetSecretValueRequest.builder().secretId(arn).versionStage("new").build());
 
-        GreengrassCoreIPCClientV2 clientV2 = null;
-        try {
-            clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
-        CountDownLatch latch = new CountDownLatch(noOfCloudCalls);
-        for (int i=0;i<=noOfCloudCalls;i++) {
-            GreengrassCoreIPCClientV2 finalClientV = clientV2;
-            CompletableFuture.supplyAsync(()->{
-                software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest getSecret =
-                        new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
-                getSecret.setSecretId("Secret1");
-                getSecret.setVersionStage("new");
-                getSecret.setRefresh(true);
-                GetSecretValueResponse response= null;
-                try {
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest getSecret =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        getSecret.setSecretId("Secret1");
+        getSecret.setVersionStage("new");
+        getSecret.setRefresh(true);
 
-                    response = finalClientV.getSecretValue(getSecret);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                } catch (ServiceError err) {
-                    assertEquals("Unable to queue request",err.getMessage());
-                }
-                latch.countDown();
-                assertEquals(arn, response.getSecretId());
-                assertEquals("id2", response.getVersionId());
-                assertEquals("secretValue2", response.getSecretValue().getSecretString());
-                return null;
-            });
-        }
-        latch.await(3, TimeUnit.MINUTES);
-        // At least 100 (default cloud call queue size) tasks are completed.Some tasks are rejected.
-        assertTrue(responseLatch.getCount()>0 && responseLatch.getCount()<=30);
+        GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
+        // Async, because only handleRequestAsync runs on that pool
+        GetSecretValueResponse response = clientV2.getSecretValueAsync(getSecret).get(30, TimeUnit.SECONDS);
+        assertEquals(arn, response.getSecretId());
+        assertEquals("id2", response.getVersionId());
+        assertEquals("secretValue2", response.getSecretValue().getSecretString());
     }
 
+    @Test
+    void GIVEN_full_cloud_request_queue_WHEN_ipc_request_THEN_rejected_with_service_error() throws Exception {
+        // One in flight, one queued, one rejected
+        startKernelWithConfig("config_small_queue_size.yaml", State.RUNNING);
+        String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
+        GetSecretValueRequest newLabelRequest =
+                GetSecretValueRequest.builder().secretId(arn).versionStage("new").build();
+
+        // Let the startup sync finish with this stub before replacing it
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(newLabelRequest);
+        CountDownLatch releaseCloudCalls = new CountDownLatch(1);
+        lenient().doAnswer((i) -> {
+            releaseCloudCalls.await(1, TimeUnit.MINUTES);
+            return software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
+                    .name("Secret1").arn(arn).secretString("secretValue2").versionId("id2")
+                    .versionStages("new").createdDate(Instant.now().minusSeconds(1000000)).build();
+        }).when(secretClient).getSecret(newLabelRequest);
+
+        GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
+        CountDownLatch rejected = new CountDownLatch(1);
+        AtomicReference<Throwable> rejection = new AtomicReference<>();
+        List<CompletableFuture<GetSecretValueResponse>> responses = new ArrayList<>();
+        try {
+            for (int i = 0; i < 3; i++) {
+                software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest getSecret =
+                        new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+                // Full arn reaches the cloud call
+                getSecret.setSecretId(arn);
+                getSecret.setVersionStage("new");
+                getSecret.setRefresh(true);
+                CompletableFuture<GetSecretValueResponse> response = clientV2.getSecretValueAsync(getSecret);
+                response.whenComplete((result, error) -> {
+                    if (error != null) {
+                        rejection.set(error.getCause() == null ? error : error.getCause());
+                        rejected.countDown();
+                    }
+                });
+                responses.add(response);
+            }
+
+            assertTrue(rejected.await(30, TimeUnit.SECONDS), "the request past the queue bound was never rejected");
+            assertTrue(rejection.get() instanceof ServiceError, "rejected with " + rejection.get());
+            assertThat(rejection.get().getMessage(), containsString("Unable to queue request"));
+        } finally {
+            releaseCloudCalls.countDown();
+        }
+
+        // Drain before teardown
+        for (CompletableFuture<GetSecretValueResponse> response : responses) {
+            try {
+                response.get(30, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                // Rejected, or still draining
+            }
+        }
+    }
     @Test
     void GIVEN_secret_service_WHEN_ipc_request_with_refresh_fails_THEN_fetch_from_cache(ExtensionContext context) throws Exception {
         ignoreExceptionOfType(context, SecretManagerException.class);
