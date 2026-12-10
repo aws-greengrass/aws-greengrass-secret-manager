@@ -443,8 +443,9 @@ public class SecretManager {
             }
             return getSecretFromCacheOrLocalStore(secretId, arn, versionId, versionStage);
         } catch (GetSecretException ex) {
-            if (ex.getStatus() == 404 && Utils.isEmpty(versionId)) {
-                // Neither the cache nor the local store holds this secret, so go to cloud for it
+            // Any 404, not just a label miss: the startup sync is asynchronous now, so a request for a version id
+            // can arrive before the download and still has to be able to reach cloud
+            if (ex.getStatus() == 404) {
                 logger.atDebug().kv("secretId", secretId).kv("label", versionStage).kv("version", versionId)
                         .log("Secret not found on disk. Trying to fetch from cloud");
                 refreshSecretFromCloud(arn, versionStage);

@@ -22,15 +22,13 @@ import com.aws.greengrass.util.Coerce;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.Setter;
 import software.amazon.awssdk.aws.greengrass.GreengrassCoreIPCService;
 
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 
@@ -50,19 +48,21 @@ public class SecretManagerService extends PluginService {
 
     private final SecretManager secretManager;
     private final AuthorizationHandler authorizationHandler;
-    private ScheduledFuture<?> scheduledSyncFuture = null;
-    private final Object scheduleSyncFutureLockObject = new Object();
+    private Future<?> syncFuture = null;
     private final ScheduledExecutorService ses;
+    private final Object scheduleSyncFutureLockObject = new Object();
     private final ChildChanged handleConfigurationChangeLambda = (whatHappened, node) -> {
         if (whatHappened == WhatHappened.timestampUpdated || whatHappened == WhatHappened.interiorAdded) {
             return;
         }
-        if (whatHappened == WhatHappened.initialized || SECRETS_TOPIC.equals(node.getName())
-                || PERIODIC_REFRESH_INTERVAL_MIN.equals(node.getName())) {
-            serviceChanged();
+        if (whatHappened == WhatHappened.initialized || node == null) {
+            // component startup handles this config state
+            return;
         }
-
-        if (node != null && CLOUD_REQUEST_QUEUE_SIZE_TOPIC.equals(node.getName())) {
+        if (SECRETS_TOPIC.equals(node.getName()) || PERIODIC_REFRESH_INTERVAL_MIN.equals(node.getName())) {
+            restartCloudSync();
+        }
+        if (CLOUD_REQUEST_QUEUE_SIZE_TOPIC.equals(node.getName())) {
             requestReinstall();
         }
     };
@@ -70,9 +70,6 @@ public class SecretManagerService extends PluginService {
     SecretManagerIPCAgent secretManagerIPCAgent;
     @Inject
     private GreengrassCoreIPCService greengrassCoreIPCService;
-    // for testing
-    @Setter
-    private CountDownLatch isInitialSyncComplete = new CountDownLatch(1);
 
     /**
      * Constructor for SecretManagerService Service.
@@ -80,7 +77,7 @@ public class SecretManagerService extends PluginService {
      * @param topics               root Configuration topic for this service
      * @param secretManager        secret manager which manages secrets
      * @param authorizationHandler authorization handler
-     * @param ses scheduled executor service
+     * @param ses                  scheduled executor service the cloud sync runs on
      */
     @Inject
     public SecretManagerService(Topics topics, SecretManager secretManager, AuthorizationHandler authorizationHandler,
@@ -94,54 +91,64 @@ public class SecretManagerService extends PluginService {
     @Override
     protected void install() throws InterruptedException {
         super.install();
-        // Re-initialize the sync counter every time the component is installed
-        setIsInitialSyncComplete(new CountDownLatch(1));
-        // subscribe will invoke serviceChanged right away to sync from cloud
         this.config.lookupTopics(CONFIGURATION_CONFIG_KEY).subscribe(this.handleConfigurationChangeLambda);
         // Re-initialize the cloud thread pool for ipc async request processing
         secretManagerIPCAgent.setCloudCallThreadPool(config);
     }
 
-    private void serviceChanged() {
+    private void cancelCloudSync(boolean interrupt) {
         synchronized (scheduleSyncFutureLockObject) {
-            if (scheduledSyncFuture != null) {
-                scheduledSyncFuture.cancel(false);
-                scheduledSyncFuture = null;
+            if (syncFuture != null) {
+                syncFuture.cancel(interrupt);
+                syncFuture = null;
             }
+        }
+    }
+
+    private void restartCloudSync() {
+        synchronized (scheduleSyncFutureLockObject) {
+            if (!State.RUNNING.equals(getState())) {
+                return;
+            }
+            cancelCloudSync(false);
+            startCloudSync();
+        }
+    }
+
+    /**
+     * Start syncing secrets from cloud, using the currently configured refresh interval. An interval of zero or less
+     * means a single sync; anything else schedules a periodic one.
+     */
+    private void startCloudSync() {
+        synchronized (scheduleSyncFutureLockObject) {
             long refreshIntervalSeconds = (long) (Coerce.toDouble(
                     this.config.lookupTopics(CONFIGURATION_CONFIG_KEY).findOrDefault(0, PERIODIC_REFRESH_INTERVAL_MIN))
                     * 60);
             Runnable syncSecrets = () -> {
-                secretManager.syncFromCloud();
-                isInitialSyncComplete.countDown();
+                try {
+                    secretManager.syncFromCloud();
+                } catch (RuntimeException e) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        logger.atDebug().cause(e).log("Interrupted while syncing secrets from cloud");
+                        return;
+                    }
+                    logger.atError().cause(e).log("Unable to sync configured secrets from cloud");
+                }
             };
+
             if (refreshIntervalSeconds <= 0) {
                 // Refresh secrets only once and return
-                syncSecrets.run();
-            } else {
-                // Schedule syncing secrets at configured intervals
-                scheduledSyncFuture = ses.scheduleAtFixedRate(() -> {
-                    try {
-                        syncSecrets.run();
-                    } catch (Exception ex) {
-                        // Scheduler future will not run scheduled tasks if one of them is completed with an exception.
-                        // This is to ensure that unknown exceptions are also caught so the scheduler keeps on running
-                        logger.atError().cause(ex).log("Unable to sync configured secrets from cloud");
-                    }
-                }, 0, refreshIntervalSeconds, TimeUnit.SECONDS);
+                syncFuture = ses.submit(syncSecrets);
+                return;
             }
+            syncFuture = ses.scheduleAtFixedRate(syncSecrets, 0, refreshIntervalSeconds, TimeUnit.SECONDS);
         }
     }
 
     @Override
     protected void shutdown() {
         logger.atDebug().log("Shutting down secrets manager");
-        synchronized (scheduleSyncFutureLockObject) {
-            if (scheduledSyncFuture != null) {
-                scheduledSyncFuture.cancel(true);
-                scheduledSyncFuture = null;
-            }
-        }
+        cancelCloudSync(true);
         logger.atDebug().log("Done shutting down secrets manager");
     }
 
@@ -163,27 +170,25 @@ public class SecretManagerService extends PluginService {
 
     @Override
     public void startup() throws InterruptedException {
-        // Wait for the initial sync to complete before marking ourselves as running.
-        // This will throw timeout exception as startup has default timeout of 2 minutes.
-        isInitialSyncComplete.await();
-        // GG_NEEDS_REVIEW: TODO: Modify secret service to only provide interface to deal with downloaded
-        // secrets during download phase.
-
-        // Since we have a valid directory, now try to load secrets if secrets file exists
-        // We don't want to load anything if there is no file, which could happen when
-        // we were not able to download any secrets due to network issues.
         try {
-            secretManager.reloadCache();
+            secretManager.reloadCache(); // loads local secrets from disk
         } catch (NoSecretFoundException e) {
             // Ignore. This means we started with empty configuration
             logger.atDebug().setEventType("secret-manager-startup").log("No secrets configured");
         } catch (SecretManagerException e) {
+            // An unreadable or corrupt local store is not fatal: start anyway and serve what the sync downloads
             logger.atWarn().setEventType("secret-manager-startup").log("Unable to reload secrets from cache "
                     + "during startup");
-        } catch (Exception e) {
-            // Put the service in ERRORED state if something unexpected happens. This should never happen.
-            serviceErrored(e);
         }
+        /*
+         * Sync once from here, and schedule the periodic refresh if one is configured. startup() is the only
+         * hook that runs on an install, a reinstall and a plain restart alike, so this is what guarantees the
+         * configured secrets are downloaded at least once per start now that install() no longer downloads.
+         * It does not go through restartCloudSync, whose RUNNING gate is there to ignore configuration changes
+         * arriving outside the component's running window.
+         */
+        startCloudSync();
+        logger.atDebug().log("Started downloading configured secrets");
         reportState(State.RUNNING);
     }
 
