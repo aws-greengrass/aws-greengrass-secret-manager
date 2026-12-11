@@ -47,7 +47,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
 import static com.aws.greengrass.deployment.DeviceConfiguration.DEVICE_PARAM_PRIVATE_KEY_PATH;
 import static com.aws.greengrass.deployment.DeviceConfiguration.SYSTEM_NAMESPACE_KEY;
 import static com.aws.greengrass.secretmanager.TestUtil.ignoreErrors;
@@ -177,8 +176,15 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
 
 
     @Test
-    void GIVEN_secret_service_And_device_config_changes_throw_ex_When_ipc_handler_called_THEN_return_from_cache() throws Exception {
+    void GIVEN_secret_service_And_device_config_changes_throw_ex_When_ipc_handler_called_THEN_return_from_cache
+            () throws Exception {
         startKernelWithConfig("config.yaml", State.RUNNING);
+        // Let the startup sync finish first
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(GetSecretValueRequest.builder()
+                .secretId("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn")
+                .versionStage(CURRENT_LABEL).build());
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
         lenient().doThrow(KeyLoadingException.class).when(mockSecurityService).getKeyPair(any(),
                 any());
         kernel.getConfig().lookup(SYSTEM_NAMESPACE_KEY, DEVICE_PARAM_PRIVATE_KEY_PATH).withValue("someKey.pem");
@@ -205,12 +211,14 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         startKernelWithConfig("config.yaml", State.RUNNING);
         ignoreExceptionOfType(context, SecretCryptoException.class);
         ignoreExceptionOfType(context, GetSecretException.class);
+        // Cloud fails below, by design
+        ignoreExceptionOfType(context, SecretManagerException.class);
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest secretExists =
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
         secretExists.setSecretId("Secret1");
         secretExists.setVersionId(VERSION_ID);
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
-        // Secret exists in cache
+        // From cache, or fetched on demand
         GetSecretValueResponse response= clientV2.getSecretValue(secretExists);
         assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh", response.getSecretId());
         assertEquals(VERSION_ID, response.getVersionId());
@@ -229,8 +237,15 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         LocalStoreMap map = kernel.getContext().get(LocalStoreMap.class);
         assertThrows(SecretCryptoException.class, ()->map.getCrypter());
 
-        // Restart secret manager service so the in-memory cache of secrets cleared
-        service.requestRestart();
+        // Sync done, then take cloud away
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(GetSecretValueRequest.builder()
+                .secretId("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn")
+                .versionStage(CURRENT_LABEL).build());
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+        lenient().doThrow(SecretManagerException.class).when(secretClient).getSecret(any());
+
+        // Listener first, or the restart outruns it
         CountDownLatch secretManagerRun = new CountDownLatch(1);
         kernel.getContext().addGlobalStateChangeListener((GreengrassService services, State was, State newState) -> {
             if (services.getName().equals(SecretManagerService.SECRET_MANAGER_SERVICE_NAME) && services.getState()
@@ -238,14 +253,15 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
                 secretManagerRun.countDown();
             }
         });
-        secretManagerRun.await();
+        service.requestRestart();
+        assertTrue(secretManagerRun.await(30, TimeUnit.SECONDS), "secret manager did not come back up after restart");
 
         // Then secrets still exist on disk
         FileSecretStore fs = kernel.getContext().get(FileSecretStore.class);
         AWSSecretResponse res = fs.get("arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh",
                 CURRENT_LABEL);
         assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh",res.getArn());
-        // The secret is not present in cache
+        // Nowhere left to serve it from
         assertThrows(ResourceNotFoundError.class, ()->clientV2.getSecretValue(secretExists));
 
         // Make security service available without secret manager restart
@@ -260,13 +276,37 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
     }
 
     @Test
-    void GIVEN_secret_service_And_device_config_changes_throw_ex_When_ipc_handler_with_refresh_called_THEN_return_from_cache(ExtensionContext context) throws Exception {
+    void GIVEN_secret_cannot_be_saved_to_disk_WHEN_ipc_request_with_refresh_THEN_downloaded_secret_is_served(
+            ExtensionContext context) throws Exception {
         ignoreExceptionOfType(context, SecretCryptoException.class);
         ignoreExceptionOfType(context, GetSecretException.class);
         startKernelWithConfig("config.yaml", State.RUNNING);
+        String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
+        GetSecretValueRequest currentLabelRequest =
+                GetSecretValueRequest.builder().secretId(arn).versionStage(CURRENT_LABEL).build();
+        // Let the startup sync finish first
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(GetSecretValueRequest.builder()
+                .secretId("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn")
+                .versionStage(CURRENT_LABEL).build());
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+
+        // Newer version identifies the source
+        lenient().doReturn(software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
+                        .name("Secret1").arn(arn).secretString("updatedSecretValue").versionId("updatedVersionId")
+                        .versionStages(CURRENT_LABEL).createdDate(Instant.now().minusSeconds(1000000)).build())
+                .when(secretClient).getSecret(currentLabelRequest);
+
+        // Break the crypter
         lenient().doThrow(KeyLoadingException.class).when(mockSecurityService).getKeyPair(any(),
                 any());
         kernel.getConfig().lookup(SYSTEM_NAMESPACE_KEY, DEVICE_PARAM_PRIVATE_KEY_PATH).withValue("someKey.pem");
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+        // Precondition asserted, not assumed
+        LocalStoreMap map = kernel.getContext().get(LocalStoreMap.class);
+        assertThrows(SecretCryptoException.class, ()->map.getCrypter());
+
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest secretExists =
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
         secretExists.setSecretId("Secret1");
@@ -274,10 +314,15 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         secretExists.setRefresh(true);
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
         GetSecretValueResponse response= clientV2.getSecretValue(secretExists);
-        assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh", response.getSecretId());
-        assertEquals(VERSION_ID, response.getVersionId());
+        // Served from memory, never persisted
+        assertEquals(arn, response.getSecretId());
+        assertEquals("updatedVersionId", response.getVersionId());
         assertTrue(response.getVersionStage().contains(CURRENT_LABEL));
-        assertEquals("secretValue", response.getSecretValue().getSecretString());
+        assertEquals("updatedSecretValue", response.getSecretValue().getSecretString());
+
+        // Disk keeps the older version
+        FileSecretStore fs = kernel.getContext().get(FileSecretStore.class);
+        assertEquals(VERSION_ID, fs.get(arn, CURRENT_LABEL).getVersionId());
     }
 
     @Test
@@ -297,30 +342,46 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
     }
 
     @Test
-    void GIVEN_secret_service_WHEN_ipc_request_partialarn_THEN_correct_response_returned() throws Exception {
+    void GIVEN_secret_service_WHEN_ipc_request_partialarn_THEN_correct_response_returned(ExtensionContext context)
+            throws Exception {
+        // Pre-download attempts log not found
+        ignoreExceptionOfType(context, GetSecretException.class);
         startKernelWithConfig("config.yaml", State.RUNNING);
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest secretWithPartialArn =
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
         secretWithPartialArn.setSecretId("partialarn");
 
-
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
-        GetSecretValueResponse response = clientV2.getSecretValue(secretWithPartialArn);
+        // The startup sync is what populates the name to arn mapping, and it no longer finishes before the
+        // component reports RUNNING, so wait for it rather than assuming it has already happened
+        GetSecretValueResponse response = getSecretValueOnceDownloaded(clientV2, secretWithPartialArn);
         assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn-43lYMk", response.getSecretId());
         assertEquals("partialarnid", response.getVersionId());
         assertTrue(response.getVersionStage().contains(CURRENT_LABEL));
         assertEquals("secretValue", response.getSecretValue().getSecretString());
     }
 
+    private GetSecretValueResponse getSecretValueOnceDownloaded(GreengrassCoreIPCClientV2 clientV2,
+            software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request) throws Exception {
+        long deadline = System.currentTimeMillis() + 30_000;
+        while (true) {
+            try {
+                return clientV2.getSecretValue(request);
+            } catch (ResourceNotFoundError e) {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw e;
+                }
+                Thread.sleep(100);
+            }
+        }
+    }
+
     @Test
     void GIVEN_secret_service_WHEN_periodic_refresh_THEN_secret_updated() throws Exception {
         startKernelWithConfig("config_refresh.yaml", State.RUNNING);
         String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
-        // This will be invoked during periodic refresh.
-        lenient().doReturn(software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
-                        .name("Secret1").arn(arn).secretString("updatedSecretValue").versionId("updatedVersionId")
-                        .versionStages( CURRENT_LABEL).createdDate(Instant.now().minusSeconds(1000000)).build())
-                .when(secretClient).getSecret(GetSecretValueRequest.builder().secretId(arn).versionStage(CURRENT_LABEL).build());
+        GetSecretValueRequest currentLabelRequest =
+                GetSecretValueRequest.builder().secretId(arn).versionStage(CURRENT_LABEL).build();
 
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest secretExists =
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
@@ -328,11 +389,20 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         secretExists.setVersionStage(CURRENT_LABEL);
 
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
+        // Read before anything newer exists
         GetSecretValueResponse response= clientV2.getSecretValue(secretExists);
         assertEquals(arn, response.getSecretId());
         assertEquals(VERSION_ID, response.getVersionId());
         assertTrue(response.getVersionStage().contains(CURRENT_LABEL));
         assertEquals("secretValue", response.getSecretValue().getSecretString());
+
+        // Newer version, for a later tick
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(currentLabelRequest);
+        lenient().doReturn(software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
+                        .name("Secret1").arn(arn).secretString("updatedSecretValue").versionId("updatedVersionId")
+                        .versionStages(CURRENT_LABEL).createdDate(Instant.now().minusSeconds(1000000)).build())
+                .when(secretClient).getSecret(currentLabelRequest);
+
         Thread.sleep(5000); // periodic refresh happens every 3 seconds as per the config.
         GetSecretValueResponse responsse= clientV2.getSecretValue(secretExists);
         assertEquals(arn, responsse.getSecretId());
@@ -344,24 +414,28 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
     void GIVEN_secret_service_WHEN_ipc_request_with_refresh_THEN_fetch_from_cloud() throws Exception {
         startKernelWithConfig("config.yaml", State.RUNNING);
         String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
-        // New secret exists on cloud.
-        lenient().doReturn(software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
-                        .name("Secret1").arn(arn).secretString("updatedSecretValue").versionId("updatedVersionId")
-                        .versionStages("new").createdDate(Instant.now().minusSeconds(1000000)).build())
-                .when(secretClient).getSecret(GetSecretValueRequest.builder().secretId(arn).versionStage("new").build());
+        GetSecretValueRequest newLabelRequest =
+                GetSecretValueRequest.builder().secretId(arn).versionStage("new").build();
 
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest getSecret =
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
         getSecret.setSecretId("Secret1");
         getSecret.setVersionStage("new");
-        // IPC request without refresh
+        // Read before anything newer exists
         GetSecretValueResponse response= clientV2.getSecretValue(getSecret);
         assertEquals(arn, response.getSecretId());
         assertEquals("id2", response.getVersionId());
         assertEquals("secretValue2", response.getSecretValue().getSecretString());
 
-        // IPC request with refresh
+        // Newer version appears on cloud
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(newLabelRequest);
+        lenient().doReturn(software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
+                        .name("Secret1").arn(arn).secretString("updatedSecretValue").versionId("updatedVersionId")
+                        .versionStages("new").createdDate(Instant.now().minusSeconds(1000000)).build())
+                .when(secretClient).getSecret(newLabelRequest);
+
+        // Only a request that asks for a refresh picks it up
         getSecret.setRefresh(true);
         GetSecretValueResponse response2= clientV2.getSecretValue(getSecret);
         assertEquals(arn, response2.getSecretId());
@@ -450,27 +524,30 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         ignoreExceptionOfType(context, SecretManagerException.class);
         startKernelWithConfig("config.yaml", State.RUNNING);
         String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
-        // New secret exists on cloud.
-        lenient().doThrow(SecretManagerException.class).when(secretClient).getSecret(GetSecretValueRequest.builder().secretId(arn).versionStage(
-                "new").build());
+        GetSecretValueRequest newLabelRequest =
+                GetSecretValueRequest.builder().secretId(arn).versionStage("new").build();
 
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest getSecret =
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
         getSecret.setSecretId("Secret1");
         getSecret.setVersionStage("new");
-        // IPC request without refresh
+        // Cache it while cloud is healthy
         GetSecretValueResponse response= clientV2.getSecretValue(getSecret);
         assertEquals(arn, response.getSecretId());
         assertEquals("id2", response.getVersionId());
         assertEquals("secretValue2", response.getSecretValue().getSecretString());
 
-        // IPC request with refresh
+        // Now cloud fails
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(newLabelRequest);
+        lenient().doThrow(SecretManagerException.class).when(secretClient).getSecret(newLabelRequest);
+
+        // Refresh falls back to cache
         getSecret.setRefresh(true);
         GetSecretValueResponse response2= clientV2.getSecretValue(getSecret);
         assertEquals(arn, response2.getSecretId());
-        assertEquals("id2", response.getVersionId());
-        assertEquals("secretValue2", response.getSecretValue().getSecretString());
+        assertEquals("id2", response2.getVersionId());
+        assertEquals("secretValue2", response2.getSecretValue().getSecretString());
     }
 
     @Test
