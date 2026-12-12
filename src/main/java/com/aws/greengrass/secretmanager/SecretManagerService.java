@@ -27,6 +27,7 @@ import software.amazon.awssdk.aws.greengrass.GreengrassCoreIPCService;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +51,9 @@ public class SecretManagerService extends PluginService {
     private final AuthorizationHandler authorizationHandler;
     private Future<?> syncFuture = null;
     private final ScheduledExecutorService ses;
+    // A one-shot download runs here, not on ses: ses has four threads shared with every service's lifecycle
+    // timeout watchdog, and a download blocked on an unreachable endpoint would hold one of them
+    private final ExecutorService executorService;
     private final Object scheduleSyncFutureLockObject = new Object();
     private final ChildChanged handleConfigurationChangeLambda = (whatHappened, node) -> {
         if (whatHappened == WhatHappened.timestampUpdated || whatHappened == WhatHappened.interiorAdded) {
@@ -77,15 +81,17 @@ public class SecretManagerService extends PluginService {
      * @param topics               root Configuration topic for this service
      * @param secretManager        secret manager which manages secrets
      * @param authorizationHandler authorization handler
-     * @param ses                  scheduled executor service the cloud sync runs on
+     * @param ses                  scheduled executor service the periodic cloud sync ticks on
+     * @param executorService      executor service a one-shot cloud sync runs on
      */
     @Inject
     public SecretManagerService(Topics topics, SecretManager secretManager, AuthorizationHandler authorizationHandler,
-                                ScheduledExecutorService ses) {
+                                ScheduledExecutorService ses, ExecutorService executorService) {
         super(topics);
         this.secretManager = secretManager;
         this.authorizationHandler = authorizationHandler;
         this.ses = ses;
+        this.executorService = executorService;
     }
 
     @Override
@@ -138,7 +144,7 @@ public class SecretManagerService extends PluginService {
 
             if (refreshIntervalSeconds <= 0) {
                 // Refresh secrets only once and return
-                syncFuture = ses.submit(syncSecrets);
+                syncFuture = executorService.submit(syncSecrets);
                 return;
             }
             syncFuture = ses.scheduleAtFixedRate(syncSecrets, 0, refreshIntervalSeconds, TimeUnit.SECONDS);

@@ -8,6 +8,7 @@ package com.aws.greengrass.secretmanager;
 import com.aws.greengrass.authorization.AuthorizationHandler;
 import com.aws.greengrass.authorization.Permission;
 import com.aws.greengrass.authorization.exceptions.AuthorizationException;
+import com.aws.greengrass.dependency.Context;
 import com.aws.greengrass.dependency.State;
 import com.aws.greengrass.lifecyclemanager.GreengrassService;
 import com.aws.greengrass.lifecyclemanager.Kernel;
@@ -34,7 +35,10 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
 import static com.aws.greengrass.secretmanager.SecretManagerService.CLOUD_REQUEST_QUEUE_SIZE_TOPIC;
@@ -51,7 +55,9 @@ import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -83,6 +89,12 @@ public class SecretManagerServiceTest {
     ArgumentCaptor<Permission> permissionCaptor;
 
     void startKernelWithConfig(String configFile, State expectedState) throws InterruptedException {
+        startKernelWithConfig(configFile, expectedState, (context) -> {
+        });
+    }
+
+    void startKernelWithConfig(String configFile, State expectedState, Consumer<Context> extraContext)
+            throws InterruptedException {
         CountDownLatch secretManagerRunning = new CountDownLatch(1);
         kernel = new Kernel();
         kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
@@ -95,6 +107,7 @@ public class SecretManagerServiceTest {
         });
         kernel.getContext().put(SecretManager.class, mockSecretManager);
         kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+        extraContext.accept(kernel.getContext());
         kernel.launch();
         assertTrue(secretManagerRunning.await(10, TimeUnit.SECONDS));
         // Wait for the startup sync before any test stubs this mock. Mockito's stubbing state is per mock, not per
@@ -335,5 +348,20 @@ public class SecretManagerServiceTest {
         doThrow(new RuntimeException("sync failed")).doNothing().when(mockSecretManager).syncFromCloud();
         startKernelWithConfig("config_refresh.yaml", State.RUNNING);
         verify(mockSecretManager, timeout(60_000).atLeast(2)).syncFromCloud();
+    }
+
+    @Test
+    void GIVEN_one_shot_sync_WHEN_component_starts_THEN_no_scheduler_thread_is_used() throws Exception {
+        // ses is the kernel's four shared threads, also used by every service's lifecycle timeout watchdog, so a
+        // download that can block on an unreachable endpoint must not occupy one of them
+        ScheduledExecutorService sesSpy = spy(Executors.newScheduledThreadPool(4));
+        try {
+            // config.yaml leaves periodicRefreshIntervalMin unset, which is the one-shot path
+            startKernelWithConfig("config.yaml", State.RUNNING,
+                    (context) -> context.put(ScheduledExecutorService.class, sesSpy));
+            verify(sesSpy, never()).submit(any(Runnable.class));
+        } finally {
+            sesSpy.shutdownNow();
+        }
     }
 }
