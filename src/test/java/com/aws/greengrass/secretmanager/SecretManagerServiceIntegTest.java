@@ -359,6 +359,13 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         assertEquals("partialarnid", response.getVersionId());
         assertTrue(response.getVersionStage().contains(CURRENT_LABEL));
         assertEquals("secretValue", response.getSecretValue().getSecretString());
+
+        // The same secret by its partial arn, with no retry: the download above registered the alias
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest byPartialArn =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        byPartialArn.setSecretId("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn");
+        assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn-43lYMk",
+                clientV2.getSecretValue(byPartialArn).getSecretId());
     }
 
     private GetSecretValueResponse getSecretValueOnceDownloaded(GreengrassCoreIPCClientV2 clientV2,

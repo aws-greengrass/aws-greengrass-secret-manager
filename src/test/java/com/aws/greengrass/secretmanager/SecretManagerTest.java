@@ -74,6 +74,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
@@ -1263,5 +1264,56 @@ class SecretManagerTest {
                 new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
         request.setSecretId(SECRET_NAME_2);
         assertEquals(SECRET_VERSION_2, sm.getSecret(request).getVersionId());
+    }
+
+    @Test
+    void GIVEN_secret_held_under_full_arn_WHEN_requested_by_partial_arn_THEN_it_is_served() throws Exception {
+        // Downloaded under its full arn, which is how every cache key is built
+        loadMockSecrets();
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecretA());
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.syncFromCloud();
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(PARTIAL_ARN);
+
+        assertEquals(ARN_1, sm.getSecret(request).getSecretId());
+    }
+
+    @Test
+    void GIVEN_secret_not_yet_cached_WHEN_first_request_by_partial_arn_THEN_it_is_served() throws Exception {
+        // Nothing synced and nothing on disk, so this request is the one that triggers the download. The alias is
+        // registered by that download, so the arn has to be resolved again before the retry reads the cache.
+        loadMockSecrets();
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecretA());
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(PARTIAL_ARN);
+
+        // The first request must succeed, not the second
+        assertEquals(ARN_1, sm.getSecret(request).getSecretId());
+    }
+
+    @Test
+    void GIVEN_partial_arn_already_resolves_WHEN_requested_again_THEN_no_cloud_call_is_made() throws Exception {
+        loadMockSecrets();
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecretA());
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.syncFromCloud();
+        clearInvocations(mockAWSSecretClient);
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(PARTIAL_ARN);
+        assertEquals(ARN_1, sm.getSecret(request).getSecretId());
+
+        // Resolving through the alias must hit the cache, not pay for a download on every request
+        verify(mockAWSSecretClient, never()).getSecret(any());
     }
 }
