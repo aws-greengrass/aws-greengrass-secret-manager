@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.aws.greengrass.deployment.DeviceConfiguration.DEVICE_PARAM_PRIVATE_KEY_PATH;
@@ -57,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -272,6 +274,135 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh",res.getArn());
         response = clientV2.getSecretValue(secretExists);
         // secret is loaded into cache
+        assertEquals("secretValue", response.getSecretValue().getSecretString());
+    }
+
+    @Test
+    void GIVEN_old_secret_on_disk_and_rotated_in_cloud_WHEN_read_before_startup_sync_after_restart_THEN_rotated_secret_served(
+            ExtensionContext context) throws Exception {
+        // Startup decrypt fails while the security service is down, by design
+        ignoreExceptionOfType(context, SecretCryptoException.class);
+        ignoreExceptionOfType(context, GetSecretException.class);
+        ignoreExceptionOfType(context, InterruptedException.class);
+        startKernelWithConfig("config.yaml", State.RUNNING);
+        String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
+        GetSecretValueRequest currentLabelRequest =
+                GetSecretValueRequest.builder().secretId(arn).versionStage(CURRENT_LABEL).build();
+        // GIVEN the startup sync has persisted the current version. partialarn is downloaded after Secret1
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(GetSecretValueRequest.builder()
+                .secretId("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn")
+                .versionStage(CURRENT_LABEL).build());
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+        FileSecretStore fs = kernel.getContext().get(FileSecretStore.class);
+        assertEquals(VERSION_ID, fs.get(arn, CURRENT_LABEL).getVersionId());
+
+        // AND cloud has rotated AWSCURRENT. The first download after the restart is the startup sync, held in flight
+        CountDownLatch syncInFlight = new CountDownLatch(1);
+        CountDownLatch releaseSync = new CountDownLatch(1);
+        AtomicInteger currentLabelDownloads = new AtomicInteger();
+        lenient().doAnswer((i) -> {
+            if (currentLabelDownloads.getAndIncrement() == 0) {
+                syncInFlight.countDown();
+                releaseSync.await(30, TimeUnit.SECONDS);
+            }
+            return software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse.builder()
+                    .name("Secret1").arn(arn).secretString("rotatedSecretValue").versionId("rotatedVersionId")
+                    .versionStages(CURRENT_LABEL).createdDate(Instant.now().minusSeconds(1000)).build();
+        }).when(secretClient).getSecret(currentLabelRequest);
+
+        // AND the security service (an HSM in the UAT) is not available yet when the component starts
+        lenient().doThrow(KeyLoadingException.class).when(mockSecurityService).getKeyPair(any(), any());
+        kernel.getConfig().lookup(SYSTEM_NAMESPACE_KEY, DEVICE_PARAM_PRIVATE_KEY_PATH).withValue("someKey.pem");
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+        LocalStoreMap map = kernel.getContext().get(LocalStoreMap.class);
+        assertThrows(SecretCryptoException.class, () -> map.getCrypter());
+
+        GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
+        try {
+            // WHEN the component restarts and reaches RUNNING with the startup sync still in flight
+            CountDownLatch secretManagerRunning = new CountDownLatch(1);
+            kernel.getContext().addGlobalStateChangeListener((GreengrassService service, State was, State newState) -> {
+                if (service.getName().equals(SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                        && State.RUNNING.equals(newState)) {
+                    secretManagerRunning.countDown();
+                }
+            });
+            kernel.getContext().get(SecretManagerService.class).requestRestart();
+            assertTrue(secretManagerRunning.await(30, TimeUnit.SECONDS), "secret manager did not restart");
+            assertTrue(syncInFlight.await(30, TimeUnit.SECONDS), "startup sync never asked for AWSCURRENT");
+
+            // AND the security service becomes available, so the old disk copy could now be decrypted
+            URI privateKey = getClass().getResource("privateKey.pem").toURI();
+            lenient().doReturn(EncryptionUtils.loadPrivateKeyPair(Paths.get(privateKey))).when(mockSecurityService)
+                    .getKeyPair(any(), any());
+
+            // AND a dependent reads the secret without asking for a refresh
+            software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest read =
+                    new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+            read.setSecretId("Secret1");
+            GetSecretValueResponse response = clientV2.getSecretValue(read);
+
+            // THEN it gets the rotated version, never the one reloaded from disk
+            assertEquals("rotatedVersionId", response.getVersionId());
+            assertEquals("rotatedSecretValue", response.getSecretValue().getSecretString());
+        } finally {
+            releaseSync.countDown();
+        }
+
+        // AND once the startup sync completes, the rotated version is still what is served
+        verify(secretClient, timeout(30_000).atLeast(2)).getSecret(currentLabelRequest);
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest read =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        read.setSecretId("Secret1");
+        GetSecretValueResponse response = clientV2.getSecretValue(read);
+        assertEquals("rotatedVersionId", response.getVersionId());
+        assertEquals("rotatedSecretValue", response.getSecretValue().getSecretString());
+    }
+
+    @Test
+    void GIVEN_cloud_unreachable_WHEN_component_restarts_THEN_read_without_refresh_served_from_disk(
+            ExtensionContext context) throws Exception {
+        // Cloud fails below, by design
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        startKernelWithConfig("config.yaml", State.RUNNING);
+        String arn = "arn:aws:secretsmanager:us-east-1:999936977227:secret:Secret1-74lYJh";
+        GetSecretValueRequest partialArnRequest = GetSecretValueRequest.builder()
+                .secretId("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn")
+                .versionStage(CURRENT_LABEL).build();
+        // GIVEN the startup sync has persisted the current version
+        verify(secretClient, timeout(30_000).atLeastOnce()).getSecret(partialArnRequest);
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+        FileSecretStore fs = kernel.getContext().get(FileSecretStore.class);
+        assertEquals(VERSION_ID, fs.get(arn, CURRENT_LABEL).getVersionId());
+
+        // WHEN the device goes offline and the component restarts
+        lenient().doThrow(SecretManagerException.class).when(secretClient).getSecret(any());
+        CountDownLatch secretManagerRunning = new CountDownLatch(1);
+        kernel.getContext().addGlobalStateChangeListener((GreengrassService service, State was, State newState) -> {
+            if (service.getName().equals(SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                    && State.RUNNING.equals(newState)) {
+                secretManagerRunning.countDown();
+            }
+        });
+        kernel.getContext().get(SecretManagerService.class).requestRestart();
+        assertTrue(secretManagerRunning.await(30, TimeUnit.SECONDS), "secret manager did not restart");
+
+        // THEN a read without refresh is served the persisted version
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest read =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        read.setSecretId("Secret1");
+        GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
+        GetSecretValueResponse response = clientV2.getSecretValue(read);
+        assertEquals(VERSION_ID, response.getVersionId());
+        assertEquals("secretValue", response.getSecretValue().getSecretString());
+
+        // AND still is once the startup sync has finished failing
+        verify(secretClient, timeout(30_000).atLeast(2)).getSecret(partialArnRequest);
+        response = clientV2.getSecretValue(read);
+        assertEquals(VERSION_ID, response.getVersionId());
         assertEquals("secretValue", response.getSecretValue().getSecretString());
     }
 

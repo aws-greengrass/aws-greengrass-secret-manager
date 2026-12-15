@@ -170,6 +170,8 @@ public class SecretManagerService extends PluginService {
 
     @Override
     public void startup() throws InterruptedException {
+        // Before the disk reload, so reads ask cloud until the sync below has run
+        secretManager.markStartupSyncPending();
         try {
             secretManager.reloadCache(); // loads local secrets from disk
         } catch (NoSecretFoundException e) {
