@@ -53,8 +53,12 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
 import static com.aws.greengrass.secretmanager.SecretManagerService.SECRETS_TOPIC;
@@ -1021,6 +1025,153 @@ class SecretManagerTest {
         response = sm.getSecret(request);
         assertArrayEquals(SECRET_VALUE_BINARY_2, response.getSecretValue().getSecretBinary());
         assertEquals(SECRET_VERSION_2, response.getVersionId());
+    }
+
+    @Test
+    void GIVEN_startup_sync_pending_WHEN_get_secret_without_refresh_THEN_rotated_secret_served_not_disk_copy()
+            throws Exception {
+        // GIVEN version 1 persisted under AWSCURRENT, and cloud has rotated AWSCURRENT to version 2
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1))).build());
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2,
+                null, SECRET_VALUE_BINARY_2, SECRET_VERSION_2, Collections.singletonList(LATEST_LABEL)));
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+
+        // WHEN the component starts, reloads the disk copy, and a read arrives before the startup sync has run
+        sm.markStartupSyncPending();
+        sm.reloadCache();
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = sm.getSecret(request);
+
+        // THEN the rotated version is served, never the disk copy
+        assertEquals(SECRET_VERSION_2, response.getVersionId());
+        assertArrayEquals(SECRET_VALUE_BINARY_2, response.getSecretValue().getSecretBinary());
+
+        // AND once the startup sync completes, reads are served from memory without asking cloud
+        sm.syncFromCloud();
+        reset(mockAWSSecretClient);
+        response = sm.getSecret(request);
+        assertEquals(SECRET_VERSION_2, response.getVersionId());
+        verify(mockAWSSecretClient, never()).getSecret(any());
+    }
+
+    @Test
+    void GIVEN_startup_sync_pending_WHEN_cloud_unreachable_THEN_disk_copy_served_offline(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        // GIVEN version 1 persisted under AWSCURRENT, and cloud unreachable
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1))).build());
+        when(mockAWSSecretClient.getSecret(any())).thenThrow(new SecretManagerException("offline"));
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.markStartupSyncPending();
+        sm.reloadCache();
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+
+        // WHEN a read arrives before the startup sync, THEN the failed cloud attempt falls back to the disk copy
+        assertEquals(SECRET_VERSION_1, sm.getSecret(request).getVersionId());
+
+        // AND once the startup sync has completed with a cloud failure, the disk copy is served without asking cloud
+        sm.syncFromCloud();
+        reset(mockAWSSecretClient);
+        assertEquals(SECRET_VERSION_1, sm.getSecret(request).getVersionId());
+        verify(mockAWSSecretClient, never()).getSecret(any());
+    }
+
+    @Test
+    void GIVEN_startup_sync_completed_WHEN_component_starts_again_THEN_reads_ask_cloud_until_next_sync()
+            throws Exception {
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1))).build());
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2,
+                null, SECRET_VALUE_BINARY_1, SECRET_VERSION_1, Collections.singletonList(LATEST_LABEL)));
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.markStartupSyncPending();
+        sm.reloadCache();
+        sm.syncFromCloud();
+
+        // WHEN the component restarts and cloud has rotated meanwhile
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2,
+                null, SECRET_VALUE_BINARY_2, SECRET_VERSION_2, Collections.singletonList(LATEST_LABEL)));
+        sm.markStartupSyncPending();
+        sm.reloadCache();
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+
+        // THEN the earlier completed sync does not count for this start
+        assertEquals(SECRET_VERSION_2, sm.getSecret(request).getVersionId());
+    }
+
+    @Test
+    void GIVEN_sync_begun_before_restart_WHEN_it_completes_after_restart_THEN_reads_still_ask_cloud()
+            throws Exception {
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1))).build());
+        CountDownLatch syncInFlight = new CountDownLatch(1);
+        CountDownLatch releaseSync = new CountDownLatch(1);
+        AtomicInteger downloads = new AtomicInteger();
+        when(mockAWSSecretClient.getSecret(any())).thenAnswer((i) -> {
+            if (downloads.getAndIncrement() == 0) {
+                syncInFlight.countDown();
+                assertTrue(releaseSync.await(10, TimeUnit.SECONDS));
+                return getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2, null, SECRET_VALUE_BINARY_1,
+                        SECRET_VERSION_1, Collections.singletonList(LATEST_LABEL));
+            }
+            return getMockSecret(SECRET_NAME_2, ARN_2, SECRET_DATE_2, null, SECRET_VALUE_BINARY_2,
+                    SECRET_VERSION_2, Collections.singletonList(LATEST_LABEL));
+        });
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.markStartupSyncPending();
+        sm.reloadCache();
+
+        // GIVEN a sync from the first start is in flight
+        Future<?> oldSync = executorService.submit(sm::syncFromCloud);
+        assertTrue(syncInFlight.await(10, TimeUnit.SECONDS));
+
+        // WHEN the component starts again and only then the old sync completes
+        sm.markStartupSyncPending();
+        releaseSync.countDown();
+        oldSync.get(10, TimeUnit.SECONDS);
+
+        // THEN the old sync did not complete the new start, so a read still asks cloud
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+        assertEquals(SECRET_VERSION_2, sm.getSecret(request).getVersionId());
+    }
+
+    @Test
+    void GIVEN_startup_sync_pending_WHEN_sync_throws_unexpectedly_THEN_reads_no_longer_ask_cloud(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        configureSecret2(Collections.singletonList(LATEST_LABEL));
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder().secrets(Collections.singletonList(
+                diskRecord(LATEST_LABEL, SECRET_VERSION_1, SECRET_VALUE_BINARY_1))).build());
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        sm.markStartupSyncPending();
+        sm.reloadCache();
+
+        // GIVEN the startup sync fails with something other than an ordinary cloud failure
+        when(mockAWSSecretClient.getSecret(any())).thenThrow(new IllegalStateException("unexpected"));
+        assertThrows(IllegalStateException.class, sm::syncFromCloud);
+
+        // WHEN a label is read, THEN it is served from memory without asking cloud on every read
+        reset(mockAWSSecretClient);
+        lenient().when(mockAWSSecretClient.getSecret(any())).thenThrow(new SecretManagerException("offline"));
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(ARN_2);
+        assertEquals(SECRET_VERSION_1, sm.getSecret(request).getVersionId());
+        verify(mockAWSSecretClient, never()).getSecret(any());
     }
 
     private void configureSecret2WithBothLabels() throws Exception {

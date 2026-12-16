@@ -40,6 +40,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -77,6 +78,9 @@ public class SecretManager {
     private final Object syncFromCloudLockObject = new Object();
     private final Object cacheLockObject = new Object();
     private List<SecretConfiguration> secretConfiguration = new ArrayList<>();
+    // Bumped per start; label reads ask cloud until a sync begun after the bump has run
+    private final AtomicLong startupGeneration = new AtomicLong();
+    private volatile long syncedGeneration = 0;
 
     /**
      * Constructor.
@@ -144,30 +148,47 @@ public class SecretManager {
      */
     public void syncFromCloud() {
         synchronized (syncFromCloudLockObject) {
-            List<SecretConfiguration> latestConfig = getSecretConfiguration();
-            // Reconcile the local store and cache when the configuration changes, and always when it is empty: an
-            // empty config with stale secrets still on disk must trigger a wipe. Empty-config reconcile is cheap
-            // (nothing to decrypt, and save is a no-op unless there is stale data to remove). Periodic syncs with an
-            // unchanged, non-empty config skip this and just refresh the latest secret from cloud below.
-            if (Utils.isEmpty(latestConfig)
-                    || !toArnLabelMap(latestConfig).equals(toArnLabelMap(this.secretConfiguration))) {
-                this.secretConfiguration = latestConfig;
-                localStoreMap.syncWithConfig(this.secretConfiguration);
-                evictUnconfiguredFromCache(this.secretConfiguration);
-            }
-
-            for (SecretConfiguration configuredSecret : this.secretConfiguration) {
-                String arn = configuredSecret.getArn();
-                if (!isSecretIdArn(arn)) {
-                    logger.atWarn().kv("Secret ", arn).log("Skipping invalid secret arn configured");
-                    continue;
+            // Captured first, so a sync begun under an older start cannot complete a newer one
+            long generation = startupGeneration.get();
+            try {
+                List<SecretConfiguration> latestConfig = getSecretConfiguration();
+                // Reconcile the local store and cache when the configuration changes, and always when it is empty:
+                // an empty config with stale secrets still on disk must trigger a wipe. Empty-config reconcile is
+                // cheap (nothing to decrypt, and save is a no-op unless there is stale data to remove). Periodic
+                // syncs with an unchanged, non-empty config skip this and just refresh the latest secret from cloud
+                // below.
+                if (Utils.isEmpty(latestConfig)
+                        || !toArnLabelMap(latestConfig).equals(toArnLabelMap(this.secretConfiguration))) {
+                    this.secretConfiguration = latestConfig;
+                    localStoreMap.syncWithConfig(this.secretConfiguration);
+                    evictUnconfiguredFromCache(this.secretConfiguration);
                 }
-                configuredSecret.getLabels().forEach((label) -> {
-                    // Download latest secret from cloud for each configured label
-                    refreshSecretFromCloud(arn, label);
-                });
+
+                for (SecretConfiguration configuredSecret : this.secretConfiguration) {
+                    String arn = configuredSecret.getArn();
+                    if (!isSecretIdArn(arn)) {
+                        logger.atWarn().kv("Secret ", arn).log("Skipping invalid secret arn configured");
+                        continue;
+                    }
+                    configuredSecret.getLabels().forEach((label) -> {
+                        // Download latest secret from cloud for each configured label
+                        refreshSecretFromCloud(arn, label);
+                    });
+                }
+            } finally {
+                // Even if a label failed or the sync threw, so reads do not ask cloud forever
+                syncedGeneration = generation;
             }
         }
+    }
+
+    /** Until a sync begun after this call has run, label reads ask cloud first, as a refresh does. */
+    public void markStartupSyncPending() {
+        startupGeneration.incrementAndGet();
+    }
+
+    private boolean isStartupSyncPending() {
+        return syncedGeneration != startupGeneration.get();
     }
 
     /**
@@ -438,7 +459,13 @@ public class SecretManager {
          */
         String arn = validateSecretId(secretId);
         try {
-            if (refreshSecret && Utils.isEmpty(versionId)) {
+            // A label may have moved while the device was down; a version id is immutable
+            boolean startupSyncPending = isStartupSyncPending();
+            if ((refreshSecret || startupSyncPending) && Utils.isEmpty(versionId)) {
+                if (!refreshSecret) {
+                    logger.atDebug().kv("secretId", secretId).kv("versionStage", versionStage)
+                            .log("Startup sync has not completed. Fetching from cloud before serving");
+                }
                 refreshSecretFromCloud(arn, versionStage);
             }
             return getSecretFromCacheOrLocalStore(secretId, arn, versionId, versionStage);
