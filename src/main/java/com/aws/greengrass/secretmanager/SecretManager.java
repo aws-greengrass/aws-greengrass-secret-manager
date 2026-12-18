@@ -319,7 +319,7 @@ public class SecretManager {
     service becomes available eventually. If refreshSecretFromCloud is being called in a loop then the loop should not
     exit entirely.
      */
-    private void refreshSecretFromCloud(String arn, String versionStage) {
+    private String refreshSecretFromCloud(String arn, String versionStage) {
         String versionLabel = Utils.isEmpty(versionStage) ? LATEST_LABEL : versionStage;
         boolean isSecretLabelConfigured = getSecretConfiguration().stream().anyMatch(
                 (secret) -> secret.getArn().contains(arn) && secret.getLabels().contains(versionStage));
@@ -327,7 +327,7 @@ public class SecretManager {
         if (!Utils.isEmpty(versionStage) && !isSecretLabelConfigured) {
             logger.atWarn().kv("secret", arn).kv("versionStage", versionStage).log("Not downloading the secret from "
                     + "cloud as it is not configured.");
-            return;
+            return resolveArn(arn);
         }
         GetSecretValueRequest request =
                 GetSecretValueRequest.builder().secretId(arn).versionStage(versionLabel).build();
@@ -348,6 +348,12 @@ public class SecretManager {
             logger.atError().kv("secret", arn).kv("versionStage", versionStage).cause(e)
                     .log("Unable to refresh secret from cloud. Local store will not be updated");
         }
+        /*
+         * Resolved through the alias map rather than from the response, so a response for some other secret cannot
+         * redirect this request to it. A download registers the alias only for its own arn, so this returns the
+         * full arn when the download was for this secret and the requested id unchanged otherwise.
+         */
+        return resolveArn(arn);
     }
 
     private void putSecretInCache(String secretArn, String versionId, GetSecretValueResponse secret) {
@@ -495,8 +501,7 @@ public class SecretManager {
         String arn = resolveArn(validateSecretId(secretId));
         try {
             if (refreshSecret && Utils.isEmpty(versionId)) {
-                refreshSecretFromCloud(arn, versionStage);
-                arn = resolveArn(arn);
+                arn = refreshSecretFromCloud(arn, versionStage);
             }
             return getSecretFromCacheOrLocalStore(secretId, arn, versionId, versionStage);
         } catch (GetSecretException ex) {
@@ -505,9 +510,7 @@ public class SecretManager {
             if (ex.getStatus() == 404) {
                 logger.atDebug().kv("secretId", secretId).kv("label", versionStage).kv("version", versionId)
                         .log("Secret not found on disk. Trying to fetch from cloud");
-                refreshSecretFromCloud(arn, versionStage);
-                // The download registered the alias, so a request made by partial arn resolves now
-                arn = resolveArn(arn);
+                arn = refreshSecretFromCloud(arn, versionStage);
             } else {
                 throw ex;
             }

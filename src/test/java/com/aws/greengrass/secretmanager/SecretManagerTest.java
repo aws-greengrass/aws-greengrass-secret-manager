@@ -1078,15 +1078,17 @@ class SecretManagerTest {
      * Secret1 configured by partial arn and present on disk under its full arn, with cloud unavailable and nothing
      * cached. This is a device that rebooted before any download completed.
      */
-    private SecretManager secret1OnDiskOnly(boolean readsConfiguration) throws Exception {
-        // A full arn resolves without consulting the configuration, so stubbing it there would go unused
-        if (readsConfiguration) {
-            getMockSecretsWithPartialArn();
-        }
+    private SecretManager secret1OnDiskOnly() throws Exception {
         when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder()
                 .secrets(new ArrayList<>(Collections.singletonList(loadMockDaoSecretA()))).build());
         lenient().when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
         return new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+    }
+
+    // Only a name needs the configuration, to reach the regex and then the store fallback
+    private SecretManager secret1OnDiskOnlyWithConfiguration() throws Exception {
+        getMockSecretsWithPartialArn();
+        return secret1OnDiskOnly();
     }
 
     private software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse getById(SecretManager sm, String id)
@@ -1101,7 +1103,8 @@ class SecretManagerTest {
     void GIVEN_full_arn_not_in_cache_WHEN_get_secret_THEN_it_is_served_from_the_local_store(ExtensionContext context)
             throws Exception {
         ignoreExceptionOfType(context, SecretManagerException.class);
-        SecretManager sm = secret1OnDiskOnly(false);
+        // A full arn resolves without consulting the configuration at all
+        SecretManager sm = secret1OnDiskOnly();
 
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, ARN_1);
 
@@ -1114,7 +1117,7 @@ class SecretManagerTest {
             ExtensionContext context) throws Exception {
         ignoreExceptionOfType(context, SecretManagerException.class);
         // Resolved without consulting the configuration: the store load matches the partial arn directly
-        SecretManager sm = secret1OnDiskOnly(false);
+        SecretManager sm = secret1OnDiskOnly();
 
         // The store load registers the alias, so resolveArn turns the partial arn into the full one before the read
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, PARTIAL_ARN);
@@ -1127,7 +1130,7 @@ class SecretManagerTest {
     void GIVEN_name_not_in_cache_WHEN_get_secret_THEN_it_is_served_from_the_local_store(ExtensionContext context)
             throws Exception {
         ignoreExceptionOfType(context, SecretManagerException.class);
-        SecretManager sm = secret1OnDiskOnly(true);
+        SecretManager sm = secret1OnDiskOnlyWithConfiguration();
 
         software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, SECRET_NAME_1);
 
