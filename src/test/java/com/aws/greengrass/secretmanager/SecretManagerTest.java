@@ -51,6 +51,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
@@ -1268,6 +1269,103 @@ class SecretManagerTest {
         assertEquals(404, e.getStatus());
         verify(mockAWSSecretClient, atLeastOnce()).getSecret(awsClientRequestCaptor.capture());
         assertEquals(PARTIAL_ARN, awsClientRequestCaptor.getValue().secretId());
+    }
+
+    @Test
+    void GIVEN_a_name_that_looks_like_an_arn_suffix_WHEN_get_secret_by_full_arn_THEN_the_exact_secret_is_served(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        /*
+         * GIVEN two secrets whose identifiers collide: Secret1 has full arn ARN_1, and a second secret named
+         * "Secret1-74lYJh" has full arn ARN_1 + "-Abc123", whose partial arn is ARN_1 exactly. Secrets Manager
+         * allows such a name, so the same string identifies either secret.
+         */
+        String collidingName = SECRET_NAME_1 + "-74lYJh";
+        String collidingArn = ARN_1 + "-Abc123";
+        AWSSecretResponse colliding = AWSSecretResponse.builder().name(collidingName).arn(collidingArn)
+                .createdDate(SECRET_DATE_2.toEpochMilli())
+                .encryptedSecretString(Base64.getEncoder()
+                        .encodeToString(crypter.encrypt(SECRET_VALUE_3.getBytes(StandardCharsets.UTF_8), collidingArn)))
+                .versionStages(new ArrayList<>(Collections.singletonList(LATEST_LABEL)))
+                .versionId(SECRET_VERSION_3).build();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(new ArrayList<>(Arrays.asList(loadMockDaoSecretAWithSecretString(), colliding))).build());
+        lenient().when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+
+        // THEN a request for Secret1's full arn is answered with Secret1, not with the secret whose partial arn it
+        // happens to be. Authorization runs on the requested string, so resolving it to the alias would hand the
+        // other secret's value to a caller authorized only for this one.
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, ARN_1);
+        assertEquals(ARN_1, response.getSecretId());
+        assertEquals(SECRET_VALUE_1, response.getSecretValue().getSecretString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, String> partialArnAliases(SecretManager sm) throws Exception {
+        Field field = SecretManager.class.getDeclaredField("partialArnToArnMap");
+        field.setAccessible(true);
+        return (Map<String, String>) field.get(sm);
+    }
+
+    @Test
+    void GIVEN_partial_arn_alias_WHEN_the_secret_is_deconfigured_THEN_the_alias_is_dropped(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        SecretManager sm = secret1OnDiskOnly();
+        assertEquals(ARN_1, getById(sm, PARTIAL_ARN).getSecretId());
+        assertEquals(ARN_1, partialArnAliases(sm).get(PARTIAL_ARN));
+
+        // WHEN the secret leaves the configuration
+        Configuration emptyConfig = new Configuration(new Context());
+        emptyConfig.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC).withValueChecked(new ArrayList<>());
+        doReturn(emptyConfig).when(mockKernelClient).getConfig();
+        sm.syncFromCloud();
+
+        // THEN the partial arn no longer resolves to it
+        assertTrue(partialArnAliases(sm).isEmpty());
+    }
+
+    @Test
+    void GIVEN_an_alias_for_an_uncached_secret_WHEN_it_is_deconfigured_THEN_the_alias_is_dropped(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretCryptoException.class);
+        // GIVEN a secret resolved from the store but never cached, because decrypting it failed. Eviction driven by
+        // the cache contents alone would never visit it, so its aliases would stay mapped for good.
+        getMockSecretsWithPartialArn();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(new ArrayList<>(Collections.singletonList(loadMockDaoSecretA()))).build());
+        LocalStoreMap failingStoreMap = mock(LocalStoreMap.class);
+        when(failingStoreMap.decrypt(any(AWSSecretResponse.class))).thenThrow(SecretCryptoException.class);
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, failingStoreMap);
+        assertEquals(ARN_1, sm.validateSecretId(SECRET_NAME_1));
+        assertEquals(ARN_1, partialArnAliases(sm).get(PARTIAL_ARN));
+
+        Configuration emptyConfig = new Configuration(new Context());
+        emptyConfig.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC).withValueChecked(new ArrayList<>());
+        doReturn(emptyConfig).when(mockKernelClient).getConfig();
+        sm.syncFromCloud();
+
+        assertTrue(partialArnAliases(sm).isEmpty());
+    }
+
+    @Test
+    void GIVEN_partial_arn_alias_WHEN_the_cache_is_reloaded_THEN_a_stale_alias_is_dropped(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        SecretManager sm = secret1OnDiskOnly();
+        assertEquals(ARN_1, getById(sm, PARTIAL_ARN).getSecretId());
+
+        // WHEN the record is gone from the store and the cache is reloaded from it
+        reset(mockDao);
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        sm.reloadCache();
+
+        // THEN the reload starts from nothing, aliases included
+        assertTrue(partialArnAliases(sm).isEmpty());
     }
 
     @Test

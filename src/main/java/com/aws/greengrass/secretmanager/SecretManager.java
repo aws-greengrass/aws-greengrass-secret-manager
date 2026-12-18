@@ -259,6 +259,10 @@ public class SecretManager {
     private void evictUnconfiguredFromCache(List<SecretConfiguration> config) {
         synchronized (cacheLockObject) {
             Map<String, Set<String>> configuredArnToLabels = toArnLabelMap(config);
+            // Aliases go by the configuration, not by the cache: findArnInLocalStore registers a name and a partial
+            // arn for a secret that has no cache entry yet, which the loop below never visits
+            nameToArnMap.values().removeIf((arn) -> isUnconfigured(arn, configuredArnToLabels.keySet()));
+            partialArnToArnMap.values().removeIf((arn) -> isUnconfigured(arn, configuredArnToLabels.keySet()));
             // values() repeats each response under several keys, so dedupe
             for (GetSecretValueResponse secret : new HashSet<>(cache.values())) {
                 Set<String> configuredLabels = configuredArnToLabels.entrySet().stream()
@@ -275,11 +279,13 @@ public class SecretManager {
                 }
                 if (configuredLabels.isEmpty()) {
                     logger.atDebug("evict-local-secret").kv("secret", secret.arn()).log();
-                    nameToArnMap.values().removeIf((arn) -> arn.equals(secret.arn()));
-                    partialArnToArnMap.values().removeIf((arn) -> arn.equals(secret.arn()));
                 }
             }
         }
+    }
+
+    private boolean isUnconfigured(String arn, Set<String> configuredArns) {
+        return configuredArns.stream().noneMatch((configuredArn) -> isArnMatch(arn, configuredArn));
     }
 
     /*
@@ -380,7 +386,7 @@ public class SecretManager {
     // Both the friendly name and the partial arn resolve to the full arn
     private void registerSecretAliases(String name, String arn) {
         nameToArnMap.put(name, arn);
-        partialArn(arn).ifPresent((partial) -> partialArnToArnMap.put(partial, arn));
+        registerPartialArnAlias(arn, false);
     }
 
     /*
@@ -391,10 +397,30 @@ public class SecretManager {
      */
     private void registerSecretAliasesIfAbsent(String name, String arn) {
         nameToArnMap.putIfAbsent(name, arn);
-        partialArn(arn).ifPresent((partial) -> partialArnToArnMap.putIfAbsent(partial, arn));
+        registerPartialArnAlias(arn, true);
     }
 
-    // The arn without the suffix, when it has one
+    /*
+     * An alias must never be able to name a different secret. Secrets Manager always appends "-" plus six
+     * characters, so every full arn is suffix shaped, and an alias that is itself suffix shaped could therefore be
+     * some other secret's full arn: a secret named "Secret1-74lYJh" has a partial arn equal to the full arn of a
+     * secret named "Secret1". Resolving that would hand one secret's value to a caller authorized for the other,
+     * since authorization runs on the requested string. Such a secret keeps the reach it had before aliases
+     * existed, by full arn and by name, and only its partial arn is given up.
+     */
+    private void registerPartialArnAlias(String arn, boolean onlyIfAbsent) {
+        Optional<String> alias = partialArn(arn);
+        if (!alias.isPresent() || partialArn(alias.get()).isPresent()) {
+            return;
+        }
+        if (onlyIfAbsent) {
+            partialArnToArnMap.putIfAbsent(alias.get(), arn);
+        } else {
+            partialArnToArnMap.put(alias.get(), arn);
+        }
+    }
+
+    // The arn without the suffix Secrets Manager appends, when it has one
     private Optional<String> partialArn(String arn) {
         Matcher matcher = SECRET_ARN_WITH_SUFFIX.matcher(arn);
         return matcher.matches() ? Optional.of(matcher.group(1)) : Optional.empty();
@@ -423,12 +449,13 @@ public class SecretManager {
             if (Utils.isEmpty(secrets)) {
                 return null;
             }
+            List<SecretConfiguration> configuredSecrets = getSecretConfiguration();
             for (AWSSecretResponse stored : secrets) {
                 final String storedArn = stored.getArn();
                 if (!secretName.equals(stored.getName()) || Utils.isEmpty(storedArn)) {
                     continue;
                 }
-                if (getSecretConfiguration().stream().anyMatch((config) -> isArnMatch(storedArn, config.getArn()))) {
+                if (configuredSecrets.stream().anyMatch((config) -> isArnMatch(storedArn, config.getArn()))) {
                     synchronized (cacheLockObject) {
                         registerSecretAliasesIfAbsent(stored.getName(), storedArn);
                     }
