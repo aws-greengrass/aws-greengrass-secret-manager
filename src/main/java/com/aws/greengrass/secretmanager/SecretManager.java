@@ -40,6 +40,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -58,6 +59,8 @@ public class SecretManager {
     public static final String VALID_SECRET_ARN_PATTERN =
             "arn:([^:]+):secretsmanager:[a-z0-9\\-]+:[0-9]{12}:secret:([a-zA-Z0-9\\\\]+/)*"
                     + "[a-zA-Z0-9/_+=,.@\\-]+(-[a-zA-Z0-9]+)?";
+    // Group 1 is the arn without the six character suffix Secrets Manager appends
+    private static final Pattern SECRET_ARN_WITH_SUFFIX = Pattern.compile("(.*:secret:.+)-[A-Za-z0-9]{6}");
     private static final String secretNotFoundErr = "Secret not found ";
     private static final String secretNotConfiguredErr = "Secret not configured ";
     private static final String IPC_REQUEST_REFRESH_FIELD = "refresh";
@@ -66,6 +69,8 @@ public class SecretManager {
     // HashMap could be read while a writer is restructuring it
     private final Map<String, GetSecretValueResponse> cache = new ConcurrentHashMap<>();
     private final Map<String, String> nameToArnMap = new ConcurrentHashMap<>();
+    // Kept apart from nameToArnMap so an arn alias can never collide with some other secret's friendly name
+    private final Map<String, String> partialArnToArnMap = new ConcurrentHashMap<>();
 
     private final AWSSecretClient secretClient;
     private final SecretStore<SecretDocument, AWSSecretResponse> secretStore;
@@ -240,6 +245,7 @@ public class SecretManager {
         synchronized (cacheLockObject) {
             logger.atDebug("clear-local-secret-cache").log();
             nameToArnMap.clear();
+            partialArnToArnMap.clear();
             cache.clear();
         }
     }
@@ -253,6 +259,10 @@ public class SecretManager {
     private void evictUnconfiguredFromCache(List<SecretConfiguration> config) {
         synchronized (cacheLockObject) {
             Map<String, Set<String>> configuredArnToLabels = toArnLabelMap(config);
+            // Aliases go by the configuration, not by the cache: findArnInLocalStore registers a name and a partial
+            // arn for a secret that has no cache entry yet, which the loop below never visits
+            nameToArnMap.values().removeIf((arn) -> isUnconfigured(arn, configuredArnToLabels.keySet()));
+            partialArnToArnMap.values().removeIf((arn) -> isUnconfigured(arn, configuredArnToLabels.keySet()));
             // values() repeats each response under several keys, so dedupe
             for (GetSecretValueResponse secret : new HashSet<>(cache.values())) {
                 Set<String> configuredLabels = configuredArnToLabels.entrySet().stream()
@@ -269,10 +279,13 @@ public class SecretManager {
                 }
                 if (configuredLabels.isEmpty()) {
                     logger.atDebug("evict-local-secret").kv("secret", secret.arn()).log();
-                    nameToArnMap.values().removeIf((arn) -> arn.equals(secret.arn()));
                 }
             }
         }
+    }
+
+    private boolean isUnconfigured(String arn, Set<String> configuredArns) {
+        return configuredArns.stream().noneMatch((configuredArn) -> isArnMatch(arn, configuredArn));
     }
 
     /*
@@ -291,7 +304,7 @@ public class SecretManager {
             return;
         }
         synchronized (cacheLockObject) {
-            nameToArnMap.put(awsSecretResponse.getName(), awsSecretResponse.getArn());
+            registerSecretAliasesIfAbsent(awsSecretResponse.getName(), awsSecretResponse.getArn());
             GetSecretValueResponse decryptedResponse;
             try {
                 decryptedResponse = localStoreMap.decrypt(awsSecretResponse);
@@ -312,15 +325,15 @@ public class SecretManager {
     service becomes available eventually. If refreshSecretFromCloud is being called in a loop then the loop should not
     exit entirely.
      */
-    private void refreshSecretFromCloud(String arn, String versionStage) {
+    private String refreshSecretFromCloud(String arn, String versionStage) {
         String versionLabel = Utils.isEmpty(versionStage) ? LATEST_LABEL : versionStage;
         boolean isSecretLabelConfigured = getSecretConfiguration().stream().anyMatch(
-                (secret) -> secret.getArn().contains(arn) && secret.getLabels().contains(versionStage));
+                (secret) -> arnsMatchEitherWay(arn, secret.getArn()) && secret.getLabels().contains(versionStage));
         // If the requested secret is not  configured, then do not download.
         if (!Utils.isEmpty(versionStage) && !isSecretLabelConfigured) {
             logger.atWarn().kv("secret", arn).kv("versionStage", versionStage).log("Not downloading the secret from "
                     + "cloud as it is not configured.");
-            return;
+            return resolveArn(arn);
         }
         GetSecretValueRequest request =
                 GetSecretValueRequest.builder().secretId(arn).versionStage(versionLabel).build();
@@ -334,13 +347,19 @@ public class SecretManager {
              */
             // Under the lock so the keys one secret spans publish as a group, and so this cannot race an eviction
             synchronized (cacheLockObject) {
-                this.nameToArnMap.put(response.name(), response.arn());
+                registerSecretAliases(response.name(), response.arn());
                 this.putSecretInCache(response);
             }
         } catch (SecretManagerException e) {
             logger.atError().kv("secret", arn).kv("versionStage", versionStage).cause(e)
                     .log("Unable to refresh secret from cloud. Local store will not be updated");
         }
+        /*
+         * Resolved through the alias map rather than from the response, so a response for some other secret cannot
+         * redirect this request to it. A download registers the alias only for its own arn, so this returns the
+         * full arn when the download was for this secret and the requested id unchanged otherwise.
+         */
+        return resolveArn(arn);
     }
 
     private void putSecretInCache(String secretArn, String versionId, GetSecretValueResponse secret) {
@@ -362,6 +381,98 @@ public class SecretManager {
         for (String label : secret.versionStages()) {
             cache.putIfAbsent(secretArn + label, secret);
         }
+    }
+
+    // Both the friendly name and the partial arn resolve to the full arn
+    private void registerSecretAliases(String name, String arn) {
+        nameToArnMap.put(name, arn);
+        registerPartialArnAlias(arn, false);
+    }
+
+    /*
+     * Fills gaps, never replaces, like putSecretInCacheIfAbsent. The store can hold two full arns under one partial
+     * arn, since save() keeps every record whose arn contains a configured arn, so a secret deleted and recreated
+     * leaves both suffixes behind. Replacing from disk would let store order decide which one a partial arn
+     * resolves to, and let it change between requests. Only a download replaces an alias.
+     */
+    private void registerSecretAliasesIfAbsent(String name, String arn) {
+        nameToArnMap.putIfAbsent(name, arn);
+        registerPartialArnAlias(arn, true);
+    }
+
+    /*
+     * An alias must never be able to name a different secret. Secrets Manager always appends "-" plus six
+     * characters, so every full arn is suffix shaped, and an alias that is itself suffix shaped could therefore be
+     * some other secret's full arn: a secret named "Secret1-74lYJh" has a partial arn equal to the full arn of a
+     * secret named "Secret1". Resolving that would hand one secret's value to a caller authorized for the other,
+     * since authorization runs on the requested string. Such a secret keeps the reach it had before aliases
+     * existed, by full arn and by name, and only its partial arn is given up.
+     */
+    private void registerPartialArnAlias(String arn, boolean onlyIfAbsent) {
+        Optional<String> alias = partialArn(arn);
+        if (!alias.isPresent() || partialArn(alias.get()).isPresent()) {
+            return;
+        }
+        if (onlyIfAbsent) {
+            partialArnToArnMap.putIfAbsent(alias.get(), arn);
+        } else {
+            partialArnToArnMap.put(alias.get(), arn);
+        }
+    }
+
+    // The arn without the suffix Secrets Manager appends, when it has one
+    private Optional<String> partialArn(String arn) {
+        Matcher matcher = SECRET_ARN_WITH_SUFFIX.matcher(arn);
+        return matcher.matches() ? Optional.of(matcher.group(1)) : Optional.empty();
+    }
+
+    /*
+     * Either side may carry the suffix: the requested arn is resolved to the full arn before a download, while the
+     * configuration may list the partial one, and a request by partial arn with no alias yet is compared against a
+     * configuration that may list the full one.
+     */
+    private boolean arnsMatchEitherWay(String requestedArn, String configuredArn) {
+        return isArnMatch(requestedArn, configuredArn) || isArnMatch(configuredArn, requestedArn);
+    }
+
+    /*
+     * Resolve a secret name against the local store, for a start that has not completed a download yet. The regex
+     * above cannot match a secret configured by partial arn, since a partial arn carries no "-XXXXXX" suffix, so
+     * without this a name stays unresolvable until a download fills the aliases. The stored record keeps name and
+     * arn in plaintext, so this costs a read and no decryption. Only a configured secret resolves, so a record the
+     * configuration no longer lists cannot be served. The aliases are registered on the way past, so a later
+     * request for the same secret resolves from the map instead of reading the store again.
+     */
+    private String findArnInLocalStore(String secretName) {
+        try {
+            List<AWSSecretResponse> secrets = secretStore.getAll().getSecrets();
+            if (Utils.isEmpty(secrets)) {
+                return null;
+            }
+            List<SecretConfiguration> configuredSecrets = getSecretConfiguration();
+            for (AWSSecretResponse stored : secrets) {
+                final String storedArn = stored.getArn();
+                if (!secretName.equals(stored.getName()) || Utils.isEmpty(storedArn)) {
+                    continue;
+                }
+                if (configuredSecrets.stream().anyMatch((config) -> isArnMatch(storedArn, config.getArn()))) {
+                    synchronized (cacheLockObject) {
+                        registerSecretAliasesIfAbsent(stored.getName(), storedArn);
+                    }
+                    return storedArn;
+                }
+            }
+        } catch (SecretManagerException e) {
+            logger.atWarn().kv("secret", secretName).setCause(e)
+                    .log("Unable to read the local store while resolving a secret name");
+        }
+        return null;
+    }
+
+    // The full arn for a requested id, or the id unchanged when nothing maps it
+    private String resolveArn(String requestedId) {
+        String byPartialArn = partialArnToArnMap.get(requestedId);
+        return byPartialArn == null ? requestedId : byPartialArn;
     }
 
     /*
@@ -436,10 +547,11 @@ public class SecretManager {
         well. Refresh secrets by label only. If refreshing the secret fails for any reason, we fall back to local
         store.
          */
-        String arn = validateSecretId(secretId);
+        // Authorization uses the requested id, so resolve the alias only for the lookups below
+        String arn = resolveArn(validateSecretId(secretId));
         try {
             if (refreshSecret && Utils.isEmpty(versionId)) {
-                refreshSecretFromCloud(arn, versionStage);
+                arn = refreshSecretFromCloud(arn, versionStage);
             }
             return getSecretFromCacheOrLocalStore(secretId, arn, versionId, versionStage);
         } catch (GetSecretException ex) {
@@ -448,7 +560,7 @@ public class SecretManager {
             if (ex.getStatus() == 404) {
                 logger.atDebug().kv("secretId", secretId).kv("label", versionStage).kv("version", versionId)
                         .log("Secret not found on disk. Trying to fetch from cloud");
-                refreshSecretFromCloud(arn, versionStage);
+                arn = refreshSecretFromCloud(arn, versionStage);
             } else {
                 throw ex;
             }
@@ -505,9 +617,13 @@ public class SecretManager {
             throw new GetSecretException(400, "SecretId absent in the request");
         }
         String arn = getArnFromCache(secretId);
-        if (!isSecretPresentInCache(arn)) {
+        // Keyed by the resolved arn, since that is what the cache uses. Without this a request by partial arn
+        // never finds its cache entry, so it reads and decrypts the store again on every request. The requested id
+        // is still what gets returned, so authorization sees what the caller asked for.
+        String resolvedArn = resolveArn(arn);
+        if (!isSecretPresentInCache(resolvedArn)) {
             try {
-                loadSecretFromLocalStore(arn);
+                loadSecretFromLocalStore(resolvedArn);
             } catch (SecretManagerException e) {
                 logger.atWarn().setCause(e).log("Unable to load secrets from cache");
             }
@@ -543,6 +659,10 @@ public class SecretManager {
                     .findFirst();
             if (matchedSecretConfig.isPresent()) {
                 return matchedSecretConfig.get().getArn();
+            }
+            String storedArn = findArnInLocalStore(secretId);
+            if (!Utils.isEmpty(storedArn)) {
+                return storedArn;
             }
             throw new GetSecretException(404, secretNotConfiguredErr + secretId);
         }
