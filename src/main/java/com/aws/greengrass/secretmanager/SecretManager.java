@@ -298,7 +298,7 @@ public class SecretManager {
             return;
         }
         synchronized (cacheLockObject) {
-            registerSecretAliases(awsSecretResponse.getName(), awsSecretResponse.getArn());
+            registerSecretAliasesIfAbsent(awsSecretResponse.getName(), awsSecretResponse.getArn());
             GetSecretValueResponse decryptedResponse;
             try {
                 decryptedResponse = localStoreMap.decrypt(awsSecretResponse);
@@ -322,7 +322,7 @@ public class SecretManager {
     private String refreshSecretFromCloud(String arn, String versionStage) {
         String versionLabel = Utils.isEmpty(versionStage) ? LATEST_LABEL : versionStage;
         boolean isSecretLabelConfigured = getSecretConfiguration().stream().anyMatch(
-                (secret) -> secret.getArn().contains(arn) && secret.getLabels().contains(versionStage));
+                (secret) -> arnsMatchEitherWay(arn, secret.getArn()) && secret.getLabels().contains(versionStage));
         // If the requested secret is not  configured, then do not download.
         if (!Utils.isEmpty(versionStage) && !isSecretLabelConfigured) {
             logger.atWarn().kv("secret", arn).kv("versionStage", versionStage).log("Not downloading the secret from "
@@ -380,10 +380,33 @@ public class SecretManager {
     // Both the friendly name and the partial arn resolve to the full arn
     private void registerSecretAliases(String name, String arn) {
         nameToArnMap.put(name, arn);
-        Matcher partialArn = SECRET_ARN_WITH_SUFFIX.matcher(arn);
-        if (partialArn.matches()) {
-            partialArnToArnMap.put(partialArn.group(1), arn);
-        }
+        partialArn(arn).ifPresent((partial) -> partialArnToArnMap.put(partial, arn));
+    }
+
+    /*
+     * Fills gaps, never replaces, like putSecretInCacheIfAbsent. The store can hold two full arns under one partial
+     * arn, since save() keeps every record whose arn contains a configured arn, so a secret deleted and recreated
+     * leaves both suffixes behind. Replacing from disk would let store order decide which one a partial arn
+     * resolves to, and let it change between requests. Only a download replaces an alias.
+     */
+    private void registerSecretAliasesIfAbsent(String name, String arn) {
+        nameToArnMap.putIfAbsent(name, arn);
+        partialArn(arn).ifPresent((partial) -> partialArnToArnMap.putIfAbsent(partial, arn));
+    }
+
+    // The arn without the suffix, when it has one
+    private Optional<String> partialArn(String arn) {
+        Matcher matcher = SECRET_ARN_WITH_SUFFIX.matcher(arn);
+        return matcher.matches() ? Optional.of(matcher.group(1)) : Optional.empty();
+    }
+
+    /*
+     * Either side may carry the suffix: the requested arn is resolved to the full arn before a download, while the
+     * configuration may list the partial one, and a request by partial arn with no alias yet is compared against a
+     * configuration that may list the full one.
+     */
+    private boolean arnsMatchEitherWay(String requestedArn, String configuredArn) {
+        return isArnMatch(requestedArn, configuredArn) || isArnMatch(configuredArn, requestedArn);
     }
 
     /*
@@ -407,7 +430,7 @@ public class SecretManager {
                 }
                 if (getSecretConfiguration().stream().anyMatch((config) -> isArnMatch(storedArn, config.getArn()))) {
                     synchronized (cacheLockObject) {
-                        registerSecretAliases(stored.getName(), storedArn);
+                        registerSecretAliasesIfAbsent(stored.getName(), storedArn);
                     }
                     return storedArn;
                 }
@@ -567,9 +590,13 @@ public class SecretManager {
             throw new GetSecretException(400, "SecretId absent in the request");
         }
         String arn = getArnFromCache(secretId);
-        if (!isSecretPresentInCache(arn)) {
+        // Keyed by the resolved arn, since that is what the cache uses. Without this a request by partial arn
+        // never finds its cache entry, so it reads and decrypts the store again on every request. The requested id
+        // is still what gets returned, so authorization sees what the caller asked for.
+        String resolvedArn = resolveArn(arn);
+        if (!isSecretPresentInCache(resolvedArn)) {
             try {
-                loadSecretFromLocalStore(arn);
+                loadSecretFromLocalStore(resolvedArn);
             } catch (SecretManagerException e) {
                 logger.atWarn().setCause(e).log("Unable to load secrets from cache");
             }

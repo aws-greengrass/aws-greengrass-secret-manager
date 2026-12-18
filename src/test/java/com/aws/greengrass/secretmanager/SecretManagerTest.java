@@ -74,6 +74,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
@@ -1174,6 +1175,99 @@ class SecretManagerTest {
         // THEN a name the configuration no longer lists stays unresolvable, store record or not
         GetSecretException e = assertThrows(GetSecretException.class, () -> sm.validateSecretId(SECRET_NAME_2));
         assertEquals(404, e.getStatus());
+    }
+
+    @Test
+    void GIVEN_secret_configured_by_partial_arn_WHEN_refreshed_by_label_THEN_it_is_downloaded() throws Exception {
+        // GIVEN Secret1 configured by partial arn with a label, and already on disk under its full arn
+        SecretConfiguration configured = SecretConfiguration.builder().arn(PARTIAL_ARN)
+                .labels(new ArrayList<>(Arrays.asList(LATEST_LABEL, SECRET_LABEL_1))).build();
+        Configuration config = new Configuration(new Context());
+        config.lookupTopics("services", SecretManagerService.SECRET_MANAGER_SERVICE_NAME)
+                .lookup(CONFIGURATION_CONFIG_KEY, SECRETS_TOPIC)
+                .withValueChecked(new ArrayList<>(Collections.singletonList(configured)));
+        doReturn(config).when(mockKernelClient).getConfig();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(new ArrayList<>(Collections.singletonList(loadMockDaoSecretA()))).build());
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecretA());
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+
+        // WHEN the secret is requested by partial arn, with refresh and a label
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(PARTIAL_ARN);
+        request.setVersionStage(SECRET_LABEL_1);
+        request.setRefresh(true);
+        sm.getSecret(request);
+
+        // THEN the refresh is not skipped as unconfigured: by then the request carries the full arn, while the
+        // configuration carries the partial one, so the match has to work in both directions
+        verify(mockAWSSecretClient).getSecret(awsClientRequestCaptor.capture());
+        assertEquals(ARN_1, awsClientRequestCaptor.getValue().secretId());
+        assertEquals(SECRET_LABEL_1, awsClientRequestCaptor.getValue().versionStage());
+    }
+
+    @Test
+    void GIVEN_secret_served_by_partial_arn_WHEN_requested_again_THEN_the_local_store_is_not_read_again(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        SecretManager sm = secret1OnDiskOnly();
+
+        // WHEN the same partial arn is requested twice
+        assertEquals(ARN_1, getById(sm, PARTIAL_ARN).getSecretId());
+        assertEquals(ARN_1, getById(sm, PARTIAL_ARN).getSecretId());
+
+        // THEN only the first request reads the store: the alias registered on the way past turns the partial arn
+        // into the full arn, which is the key the cache is populated under
+        verify(mockDao, times(1)).getAll();
+    }
+
+    @Test
+    void GIVEN_two_records_under_one_partial_arn_WHEN_get_secret_THEN_the_resolved_arn_does_not_change()
+            throws Exception {
+        // GIVEN Secret1 deleted and recreated, so the store holds two full arns under the one partial arn. save()
+        // keeps every record whose arn contains a configured arn, so both suffixes survive.
+        String recreatedArn = PARTIAL_ARN + "-9zPqRs";
+        AWSSecretResponse recreated = AWSSecretResponse.builder().name(SECRET_NAME_1).arn(recreatedArn)
+                .createdDate(SECRET_DATE_2.toEpochMilli())
+                .encryptedSecretString(Base64.getEncoder()
+                        .encodeToString(crypter.encrypt(SECRET_VALUE_2.getBytes(StandardCharsets.UTF_8), recreatedArn)))
+                .versionStages(new ArrayList<>(Collections.singletonList(LATEST_LABEL)))
+                .versionId(SECRET_VERSION_2).build();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(new ArrayList<>(Arrays.asList(loadMockDaoSecretA(), recreated))).build());
+        lenient().when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+
+        // THEN the first record loaded owns the alias: a store load fills gaps and never replaces, so the record
+        // order on disk cannot decide which secret a partial arn resolves to
+        assertEquals(ARN_1, getById(sm, PARTIAL_ARN).getSecretId());
+        assertEquals(ARN_1, getById(sm, SECRET_NAME_1).getSecretId());
+    }
+
+    @Test
+    void GIVEN_cloud_returns_another_secret_WHEN_get_secret_THEN_it_is_not_served_for_the_requested_one(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, GetSecretException.class);
+        // GIVEN nothing on disk for the requested secret, and a cloud response that belongs to a different secret
+        getMockSecretsWithPartialArn();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder().secrets(new ArrayList<>()).build());
+        when(mockAWSSecretClient.getSecret(any())).thenReturn(getMockSecretB());
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(PARTIAL_ARN);
+        request.setRefresh(true);
+
+        // THEN the request fails rather than being answered with the other secret. Taking the arn from the response
+        // would hand Secret2 back to a caller that asked for Secret1.
+        GetSecretException e = assertThrows(GetSecretException.class, () -> sm.getSecret(request));
+        assertEquals(404, e.getStatus());
+        verify(mockAWSSecretClient, atLeastOnce()).getSecret(awsClientRequestCaptor.capture());
+        assertEquals(PARTIAL_ARN, awsClientRequestCaptor.getValue().secretId());
     }
 
     @Test
