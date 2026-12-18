@@ -380,6 +380,39 @@ public class SecretManager {
         }
     }
 
+    /*
+     * Resolve a secret name against the local store, for a start that has not completed a download yet. The regex
+     * above cannot match a secret configured by partial arn, since a partial arn carries no "-XXXXXX" suffix, so
+     * without this a name stays unresolvable until a download fills the aliases. The stored record keeps name and
+     * arn in plaintext, so this costs a read and no decryption. Only a configured secret resolves, so a record the
+     * configuration no longer lists cannot be served. The aliases are registered on the way past, so a later
+     * request for the same secret resolves from the map instead of reading the store again.
+     */
+    private String findArnInLocalStore(String secretName) {
+        try {
+            List<AWSSecretResponse> secrets = secretStore.getAll().getSecrets();
+            if (Utils.isEmpty(secrets)) {
+                return null;
+            }
+            for (AWSSecretResponse stored : secrets) {
+                final String storedArn = stored.getArn();
+                if (!secretName.equals(stored.getName()) || Utils.isEmpty(storedArn)) {
+                    continue;
+                }
+                if (getSecretConfiguration().stream().anyMatch((config) -> isArnMatch(storedArn, config.getArn()))) {
+                    synchronized (cacheLockObject) {
+                        registerSecretAliases(stored.getName(), storedArn);
+                    }
+                    return storedArn;
+                }
+            }
+        } catch (SecretManagerException e) {
+            logger.atWarn().kv("secret", secretName).setCause(e)
+                    .log("Unable to read the local store while resolving a secret name");
+        }
+        return null;
+    }
+
     // The full arn for a requested id, or the id unchanged when nothing maps it
     private String resolveArn(String requestedId) {
         String byPartialArn = partialArnToArnMap.get(requestedId);
@@ -569,6 +602,10 @@ public class SecretManager {
                     .findFirst();
             if (matchedSecretConfig.isPresent()) {
                 return matchedSecretConfig.get().getArn();
+            }
+            String storedArn = findArnInLocalStore(secretId);
+            if (!Utils.isEmpty(storedArn)) {
+                return storedArn;
             }
             throw new GetSecretException(404, secretNotConfiguredErr + secretId);
         }

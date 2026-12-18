@@ -1074,6 +1074,105 @@ class SecretManagerTest {
                 .versionStages(Collections.singletonList(label)).versionId(versionId).build();
     }
 
+    /*
+     * Secret1 configured by partial arn and present on disk under its full arn, with cloud unavailable and nothing
+     * cached. This is a device that rebooted before any download completed.
+     */
+    private SecretManager secret1OnDiskOnly(boolean readsConfiguration) throws Exception {
+        // A full arn resolves without consulting the configuration, so stubbing it there would go unused
+        if (readsConfiguration) {
+            getMockSecretsWithPartialArn();
+        }
+        when(mockDao.getAll()).thenAnswer((i) -> SecretDocument.builder()
+                .secrets(new ArrayList<>(Collections.singletonList(loadMockDaoSecretA()))).build());
+        lenient().when(mockAWSSecretClient.getSecret(any())).thenThrow(SecretManagerException.class);
+        return new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, localStoreMap);
+    }
+
+    private software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse getById(SecretManager sm, String id)
+            throws GetSecretException {
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request =
+                new software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest();
+        request.setSecretId(id);
+        return sm.getSecret(request);
+    }
+
+    @Test
+    void GIVEN_full_arn_not_in_cache_WHEN_get_secret_THEN_it_is_served_from_the_local_store(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        SecretManager sm = secret1OnDiskOnly(false);
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, ARN_1);
+
+        assertEquals(ARN_1, response.getSecretId());
+        assertEquals(SECRET_VERSION_1, response.getVersionId());
+    }
+
+    @Test
+    void GIVEN_partial_arn_not_in_cache_WHEN_get_secret_THEN_it_is_served_from_the_local_store(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        // Resolved without consulting the configuration: the store load matches the partial arn directly
+        SecretManager sm = secret1OnDiskOnly(false);
+
+        // The store load registers the alias, so resolveArn turns the partial arn into the full one before the read
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, PARTIAL_ARN);
+
+        assertEquals(ARN_1, response.getSecretId());
+        assertEquals(SECRET_VERSION_1, response.getVersionId());
+    }
+
+    @Test
+    void GIVEN_name_not_in_cache_WHEN_get_secret_THEN_it_is_served_from_the_local_store(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, SecretManagerException.class);
+        SecretManager sm = secret1OnDiskOnly(true);
+
+        software.amazon.awssdk.aws.greengrass.model.GetSecretValueResponse response = getById(sm, SECRET_NAME_1);
+
+        assertEquals(ARN_1, response.getSecretId());
+        assertEquals(SECRET_VERSION_1, response.getVersionId());
+    }
+
+    @Test
+    void GIVEN_name_not_in_cache_WHEN_validate_secret_THEN_the_arn_is_resolved_from_the_local_store() throws Exception {
+        // GIVEN Secret1 configured by partial arn, which has no "-XXXXXX" suffix for the configuration fallback to
+        // match, and present on disk under its full arn. This is a device that has not completed a download yet
+        getMockSecretsWithPartialArn();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(new ArrayList<>(Arrays.asList(loadMockDaoSecretA()))).build());
+
+        LocalStoreMap mockLocalStoreMap = mock(LocalStoreMap.class);
+        when(mockLocalStoreMap.decrypt(any(AWSSecretResponse.class))).thenAnswer(inv -> {
+            AWSSecretResponse r = inv.getArgument(0);
+            return getMockSecret(r.getName(), r.getArn(), SECRET_DATE_1, null,
+                    SECRET_VALUE_BINARY_1, r.getVersionId(), r.getVersionStages());
+        });
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, mockLocalStoreMap);
+
+        // WHEN the secret is requested by its friendly name, with nothing cached
+        String arn = sm.validateSecretId(SECRET_NAME_1);
+
+        // THEN the stored record supplies the full arn
+        assertEquals(ARN_1, arn);
+    }
+
+    @Test
+    void GIVEN_unconfigured_secret_on_disk_WHEN_validate_secret_by_name_THEN_it_is_not_resolved() throws Exception {
+        // GIVEN only Secret1 configured, and a leftover record for Secret2 on disk
+        getMockSecretsWithPartialArn();
+        when(mockDao.getAll()).thenReturn(SecretDocument.builder()
+                .secrets(new ArrayList<>(Arrays.asList(loadMockDaoSecretB()))).build());
+
+        SecretManager sm = new SecretManager(mockAWSSecretClient, mockDao, mockKernelClient, mock(LocalStoreMap.class));
+
+        // THEN a name the configuration no longer lists stays unresolvable, store record or not
+        GetSecretException e = assertThrows(GetSecretException.class, () -> sm.validateSecretId(SECRET_NAME_2));
+        assertEquals(404, e.getStatus());
+    }
+
     @Test
     void GIVEN_cached_secret_WHEN_removed_from_configuration_THEN_evicted_from_cache(ExtensionContext context)
             throws Exception {
