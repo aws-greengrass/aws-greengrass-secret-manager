@@ -8,6 +8,7 @@ package com.aws.greengrass.secretmanager;
 import com.aws.greengrass.authorization.AuthorizationHandler;
 import com.aws.greengrass.authorization.Permission;
 import com.aws.greengrass.authorization.exceptions.AuthorizationException;
+import com.aws.greengrass.dependency.Context;
 import com.aws.greengrass.dependency.State;
 import com.aws.greengrass.lifecyclemanager.GreengrassService;
 import com.aws.greengrass.lifecyclemanager.Kernel;
@@ -34,7 +35,10 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
 import static com.aws.greengrass.secretmanager.SecretManagerService.CLOUD_REQUEST_QUEUE_SIZE_TOPIC;
@@ -44,14 +48,19 @@ import static com.aws.greengrass.secretmanager.TestUtil.ignoreErrors;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionOfType;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasItem;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -66,6 +75,7 @@ public class SecretManagerServiceTest {
     private final String VERSION_LABEL = "label";
     private final String CURRENT_LABEL = "AWSCURRENT";
     private Kernel kernel;
+    private ScheduledExecutorService sesOverride;
 
     @TempDir
     Path rootDir;
@@ -83,6 +93,12 @@ public class SecretManagerServiceTest {
     ArgumentCaptor<Permission> permissionCaptor;
 
     void startKernelWithConfig(String configFile, State expectedState) throws InterruptedException {
+        startKernelWithConfig(configFile, expectedState, (context) -> {
+        });
+    }
+
+    void startKernelWithConfig(String configFile, State expectedState, Consumer<Context> extraContext)
+            throws InterruptedException {
         CountDownLatch secretManagerRunning = new CountDownLatch(1);
         kernel = new Kernel();
         kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
@@ -95,6 +111,7 @@ public class SecretManagerServiceTest {
         });
         kernel.getContext().put(SecretManager.class, mockSecretManager);
         kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+        extraContext.accept(kernel.getContext());
         kernel.launch();
         assertTrue(secretManagerRunning.await(10, TimeUnit.SECONDS));
         // Wait for the startup sync before any test stubs this mock. Mockito's stubbing state is per mock, not per
@@ -105,7 +122,14 @@ public class SecretManagerServiceTest {
 
     @AfterEach
     void cleanup() {
+        SecretManagerService.initialSyncTimeoutSeconds = SecretManagerService.DEFAULT_INITIAL_SYNC_TIMEOUT_SECONDS;
         kernel.shutdown();
+        if (sesOverride != null) {
+            // After the kernel, never before: softShutdown schedules each service's stopping timeout on whatever
+            // scheduler is in the context, and kernel.shutdown() shuts that scheduler down itself
+            sesOverride.shutdownNow();
+            sesOverride = null;
+        }
     }
 
     @BeforeEach
@@ -113,6 +137,51 @@ public class SecretManagerServiceTest {
         // Set this property for kernel to scan its own classpath to find plugins
         System.setProperty("aws.greengrass.scanSelfClasspath", "true");
         ignoreErrors(context);
+    }
+
+    @Test
+    void GIVEN_sync_fails_WHEN_component_starts_THEN_it_still_reports_running(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, RuntimeException.class);
+
+        // A failing download must not hold the component out of RUNNING, and must still release the wait
+        doThrow(new RuntimeException("cloud unreachable")).when(mockSecretManager).syncFromCloud();
+
+        startKernelWithConfig("config.yaml", State.RUNNING);
+    }
+
+    @Test
+    void GIVEN_first_pass_throws_an_error_WHEN_component_starts_THEN_it_does_not_wait_out_the_bound()
+            throws Exception {
+        // An Error is not caught inside the pass, so only the countDown in the finally releases the wait. Without
+        // it, startup() sits out the full bound and startKernelWithConfig's wait for RUNNING expires first.
+        doThrow(new Error("sync blew up")).when(mockSecretManager).syncFromCloud();
+
+        assertDoesNotThrow(() -> startKernelWithConfig("config.yaml", State.RUNNING));
+    }
+
+    @Test
+    void GIVEN_component_stopped_WHEN_config_changes_THEN_the_sync_is_not_restarted() throws Exception {
+        startKernelWithConfig("config.yaml", State.RUNNING);
+        GreengrassService service = kernel.locate(SecretManagerService.SECRET_MANAGER_SERVICE_NAME);
+
+        CountDownLatch stopped = new CountDownLatch(1);
+        kernel.getContext().addGlobalStateChangeListener((changed, was, newState) -> {
+            if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(changed.getName())
+                    && State.FINISHED.equals(newState)) {
+                stopped.countDown();
+            }
+        });
+        service.requestStop();
+        assertTrue(stopped.await(30, TimeUnit.SECONDS), "component did not stop");
+
+        reset(mockSecretManager);
+        service.getConfig().lookup(CONFIGURATION_CONFIG_KEY, PERIODIC_REFRESH_INTERVAL_MIN).withValue(0.05);
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+
+        // A stopped component defers the change rather than downloading secrets it is not serving
+        verify(mockSecretManager, after(2000).never()).syncFromCloud();
     }
 
     @Test
@@ -128,6 +197,241 @@ public class SecretManagerServiceTest {
         startKernelWithConfig("config.yaml", State.RUNNING);
         // Download still happens, off the lifecycle thread
         verify(mockSecretManager, timeout(30_000)).syncFromCloud();
+    }
+
+    @Test
+    void GIVEN_component_starts_WHEN_startup_runs_THEN_the_cache_is_reloaded_before_the_download() throws Exception {
+        /*
+         * The reload is what fills nameToArnMap from disk, so a secret configured by partial arn resolves by name
+         * after an offline reboot. It has to run before the download, because it clears the cache and the other
+         * order could drop a freshly downloaded secret. Asserted by parking the reload rather than with InOrder:
+         * the download runs on another thread, so mock call order alone would not pin the submission point.
+         */
+        CountDownLatch reloadStarted = new CountDownLatch(1);
+        CountDownLatch releaseReload = new CountDownLatch(1);
+        doAnswer((invocation) -> {
+            reloadStarted.countDown();
+            releaseReload.await(1, TimeUnit.MINUTES);
+            return null;
+        }).when(mockSecretManager).reloadCache();
+
+        try {
+            kernel = new Kernel();
+            kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
+                    getClass().getResource("config.yaml").toString());
+            kernel.getContext().put(SecretManager.class, mockSecretManager);
+            kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+            kernel.launch();
+
+            assertTrue(reloadStarted.await(30, TimeUnit.SECONDS), "the reload never started");
+            verify(mockSecretManager, after(2000).never()).syncFromCloud();
+        } finally {
+            releaseReload.countDown();
+        }
+        verify(mockSecretManager, timeout(30_000)).syncFromCloud();
+    }
+
+    @Test
+    void GIVEN_first_pass_never_finishes_WHEN_the_bound_expires_THEN_it_still_reports_running() throws Exception {
+        // Shortened so the test does not sit out the production bound. Nothing ever releases this pass, so RUNNING
+        // can only arrive by the bound expiring.
+        SecretManagerService.initialSyncTimeoutSeconds = 2;
+        CountDownLatch passStarted = new CountDownLatch(1);
+        doAnswer((invocation) -> {
+            passStarted.countDown();
+            new CountDownLatch(1).await(1, TimeUnit.MINUTES);
+            return null;
+        }).when(mockSecretManager).syncFromCloud();
+
+        CountDownLatch running = new CountDownLatch(1);
+        kernel = new Kernel();
+        kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
+                getClass().getResource("config.yaml").toString());
+        kernel.getContext().addGlobalStateChangeListener((service, was, newState) -> {
+            if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(service.getName())
+                    && State.RUNNING.equals(newState)) {
+                running.countDown();
+            }
+        });
+        kernel.getContext().put(SecretManager.class, mockSecretManager);
+        kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+        kernel.launch();
+
+        assertTrue(passStarted.await(30, TimeUnit.SECONDS), "the first pass never started");
+        // Without the bound the lifecycle thread parks until the kernel's startup timeout errors the component,
+        // and every HARD depender waits behind it instead of starting on a stale secret
+        assertTrue(running.await(30, TimeUnit.SECONDS), "did not report RUNNING after the bound expired");
+    }
+
+    @Test
+    void GIVEN_stop_requested_WHILE_starting_THEN_it_does_not_report_running() throws Exception {
+        CountDownLatch passStarted = new CountDownLatch(1);
+        doAnswer((invocation) -> {
+            passStarted.countDown();
+            // Interrupted by shutdown's cancel, which releases the latch and lets startup() run on in STOPPING
+            new CountDownLatch(1).await(1, TimeUnit.MINUTES);
+            return null;
+        }).when(mockSecretManager).syncFromCloud();
+
+        CountDownLatch running = new CountDownLatch(1);
+        kernel = new Kernel();
+        kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
+                getClass().getResource("config.yaml").toString());
+        kernel.getContext().addGlobalStateChangeListener((service, was, newState) -> {
+            if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(service.getName())
+                    && State.RUNNING.equals(newState)) {
+                running.countDown();
+            }
+        });
+        kernel.getContext().put(SecretManager.class, mockSecretManager);
+        kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+        kernel.launch();
+        assertTrue(passStarted.await(30, TimeUnit.SECONDS), "the first pass never started");
+
+        GreengrassService service = kernel.locate(SecretManagerService.SECRET_MANAGER_SERVICE_NAME);
+        CountDownLatch stopped = new CountDownLatch(1);
+        kernel.getContext().addGlobalStateChangeListener((changed, was, newState) -> {
+            if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(changed.getName())
+                    && State.FINISHED.equals(newState)) {
+                stopped.countDown();
+            }
+        });
+        service.requestStop();
+        assertTrue(stopped.await(30, TimeUnit.SECONDS), "component did not stop");
+        assertFalse(running.await(1, TimeUnit.SECONDS), "reported RUNNING after a stop was requested");
+
+        reset(mockSecretManager);
+        service.getConfig().lookup(CONFIGURATION_CONFIG_KEY, PERIODIC_REFRESH_INTERVAL_MIN).withValue(0.05);
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+
+        /*
+         * The real consequence of the check: a stop that lands while startup() is waiting must not leave the
+         * component marked as serving, or a later configuration change downloads secrets for a stopped component.
+         * Lifecycle rejects a RUNNING report from STOPPING on its own, so the deferral is what observes the flag.
+         */
+        verify(mockSecretManager, after(2000).never()).syncFromCloud();
+    }
+
+    @Test
+    void GIVEN_config_changed_while_stopped_WHEN_restarted_THEN_the_start_syncs_once() throws Exception {
+        startKernelWithConfig("config.yaml", State.RUNNING);
+        GreengrassService service = kernel.locate(SecretManagerService.SECRET_MANAGER_SERVICE_NAME);
+
+        CountDownLatch stopped = new CountDownLatch(1);
+        kernel.getContext().addGlobalStateChangeListener((changed, was, newState) -> {
+            if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(changed.getName())
+                    && State.FINISHED.equals(newState)) {
+                stopped.countDown();
+            }
+        });
+        service.requestStop();
+        assertTrue(stopped.await(30, TimeUnit.SECONDS), "component did not stop");
+
+        // A long interval, so the restart's own pass is the only one the schedule produces within the window
+        service.getConfig().lookup(CONFIGURATION_CONFIG_KEY, PERIODIC_REFRESH_INTERVAL_MIN).withValue(60);
+        kernel.getContext().runOnPublishQueueAndWait(() -> {
+        });
+        reset(mockSecretManager);
+        service.requestStart();
+
+        /*
+         * The change arrived while stopped, and the restart's own sync reads the configuration fresh, so it is
+         * already incorporated. Carrying the deferral across the stop would cancel that pass and download every
+         * configured secret a second time for no new information.
+         */
+        verify(mockSecretManager, after(5000).times(1)).syncFromCloud();
+    }
+
+    @Test
+    void GIVEN_one_shot_sync_WHEN_component_starts_THEN_no_scheduler_thread_is_used() throws Exception {
+        /*
+         * ses is the kernel's four shared threads, also used by every service's lifecycle timeout watchdog, so a
+         * download that can block on an unreachable endpoint must not occupy one of them. startup() waits on that
+         * download, so on ses it would also be waiting for one of those four threads to come free.
+         * cleanup() disposes of the override, because the kernel keeps using it while services stop.
+         */
+        sesOverride = spy(Executors.newScheduledThreadPool(4));
+        // config.yaml leaves periodicRefreshIntervalMin unset, which is the one-shot path
+        startKernelWithConfig("config.yaml", State.RUNNING,
+                (context) -> context.put(ScheduledExecutorService.class, sesOverride));
+        verify(sesOverride, never()).submit(any(Runnable.class));
+    }
+
+    @Test
+    void GIVEN_first_pass_blocked_WHEN_component_starts_THEN_running_waits_for_it() throws Exception {
+        CountDownLatch passStarted = new CountDownLatch(1);
+        CountDownLatch releasePass = new CountDownLatch(1);
+        doAnswer((invocation) -> {
+            passStarted.countDown();
+            releasePass.await(1, TimeUnit.MINUTES);
+            return null;
+        }).when(mockSecretManager).syncFromCloud();
+
+        CountDownLatch running = new CountDownLatch(1);
+        try {
+            // Not startKernelWithConfig: this test needs to observe that RUNNING has not arrived yet
+            kernel = new Kernel();
+            kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
+                    getClass().getResource("config.yaml").toString());
+            kernel.getContext().addGlobalStateChangeListener((service, was, newState) -> {
+                if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(service.getName())
+                        && State.RUNNING.equals(newState)) {
+                    running.countDown();
+                }
+            });
+            kernel.getContext().put(SecretManager.class, mockSecretManager);
+            kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+            kernel.launch();
+
+            assertTrue(passStarted.await(30, TimeUnit.SECONDS), "the first pass never started");
+            // The ordering this change exists for: a HARD depender gates on RUNNING, so RUNNING must not arrive
+            // until the download has had its turn
+            assertFalse(running.await(5, TimeUnit.SECONDS), "reported RUNNING before the first pass finished");
+        } finally {
+            releasePass.countDown();
+        }
+        assertTrue(running.await(30, TimeUnit.SECONDS), "did not report RUNNING once the first pass finished");
+    }
+
+    @Test
+    void GIVEN_config_changes_while_starting_WHEN_running_THEN_the_change_is_applied() throws Exception {
+        CountDownLatch syncStarted = new CountDownLatch(1);
+        CountDownLatch releaseSync = new CountDownLatch(1);
+        doAnswer((invocation) -> {
+            syncStarted.countDown();
+            releaseSync.await(1, TimeUnit.MINUTES);
+            return null;
+        }).when(mockSecretManager).syncFromCloud();
+
+        CountDownLatch running = new CountDownLatch(1);
+        try {
+            kernel = new Kernel();
+            kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
+                    getClass().getResource("config.yaml").toString());
+            kernel.getContext().addGlobalStateChangeListener((service, was, newState) -> {
+                if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(service.getName())
+                        && State.RUNNING.equals(newState)) {
+                    running.countDown();
+                }
+            });
+            kernel.getContext().put(SecretManager.class, mockSecretManager);
+            kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+            kernel.launch();
+
+            assertTrue(syncStarted.await(30, TimeUnit.SECONDS), "the initial sync never started");
+            // Arrives while startup() is still waiting, so the watcher defers it rather than restarting the sync
+            kernel.getContext().get(SecretManagerService.class).getConfig()
+                    .lookup(CONFIGURATION_CONFIG_KEY, PERIODIC_REFRESH_INTERVAL_MIN).withValue(0.05);
+            kernel.getContext().runOnPublishQueueAndWait(() -> {
+            });
+        } finally {
+            releaseSync.countDown();
+        }
+
+        assertTrue(running.await(30, TimeUnit.SECONDS), "did not report RUNNING once the first pass finished");
+        // Dropped rather than deferred, the configured secret would not be downloaded until the next start
+        verify(mockSecretManager, timeout(30_000).atLeast(2)).syncFromCloud();
     }
 
     private com.aws.greengrass.secretmanager.model.v1.GetSecretValueResult convertSecret(byte[] bytes)
@@ -256,11 +560,12 @@ public class SecretManagerServiceTest {
     }
 
     @Test
-    void GIVEN_cloud_sync_blocked_WHEN_component_restarts_THEN_lifecycle_runs_and_sync_is_interrupted()
-            throws Exception {
+    void GIVEN_cloud_sync_blocked_WHEN_component_stops_THEN_the_in_flight_sync_is_interrupted() throws Exception {
+        CountDownLatch syncStarted = new CountDownLatch(1);
         CountDownLatch releaseSync = new CountDownLatch(1);
         CountDownLatch syncInterrupted = new CountDownLatch(1);
         doAnswer((invocation) -> {
+            syncStarted.countDown();
             try {
                 releaseSync.await(1, TimeUnit.MINUTES);
             } catch (InterruptedException e) {
@@ -271,22 +576,19 @@ public class SecretManagerServiceTest {
         }).when(mockSecretManager).syncFromCloud();
 
         try {
-            // Reaching RUNNING at all is the assertion: a sync on the lifecycle thread would block startup() here
-            // until the latch released, and the state wait would time out
-            startKernelWithConfig("config.yaml", State.RUNNING);
+            // Not startKernelWithConfig: startup() now waits for this pass, so RUNNING only arrives at the bound
+            kernel = new Kernel();
+            kernel.parseArgs("-r", rootDir.toAbsolutePath().toString(), "-i",
+                    getClass().getResource("config.yaml").toString());
+            kernel.getContext().put(SecretManager.class, mockSecretManager);
+            kernel.getContext().put(AuthorizationHandler.class, mockAuthorizationHandler);
+            kernel.launch();
 
-            CountDownLatch runningAgain = new CountDownLatch(1);
-            kernel.getContext().addGlobalStateChangeListener((service, was, newState) -> {
-                if (SecretManagerService.SECRET_MANAGER_SERVICE_NAME.equals(service.getName())
-                        && State.STARTING.equals(was) && State.RUNNING.equals(newState)) {
-                    runningAgain.countDown();
-                }
-            });
+            assertTrue(syncStarted.await(30, TimeUnit.SECONDS), "the initial sync never started");
             kernel.getContext().get(SecretManagerService.class).requestRestart();
 
-            // A held lifecycle thread would miss the shutdown timeout and error the component instead
-            assertTrue(runningAgain.await(30, TimeUnit.SECONDS), "did not restart while a sync was in flight");
-            // shutdown() cancels with interrupt, so the in-flight download is abandoned, not left running
+            // shutdown() cancels with interrupt, so a download in flight while startup() waits is abandoned
+            // rather than left running
             assertTrue(syncInterrupted.await(30, TimeUnit.SECONDS), "in-flight sync was not interrupted");
         } finally {
             releaseSync.countDown();
