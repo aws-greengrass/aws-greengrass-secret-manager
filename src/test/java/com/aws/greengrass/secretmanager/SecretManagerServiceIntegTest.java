@@ -352,28 +352,15 @@ public class SecretManagerServiceIntegTest extends BaseITCase {
         secretWithPartialArn.setSecretId("partialarn");
 
         GreengrassCoreIPCClientV2 clientV2 = IPCTestUtils.connectV2Client(kernel, "ComponentRequestingSecrets");
-        // The startup sync is what populates the name to arn mapping, and it no longer finishes before the
-        // component reports RUNNING, so wait for it rather than assuming it has already happened
-        GetSecretValueResponse response = getSecretValueOnceDownloaded(clientV2, secretWithPartialArn);
+        /*
+         * Read once, with no retry. RUNNING now follows the first download, so a retry here could only hide that
+         * ordering being lost. The mocked cloud client answers immediately, so the startup bound cannot expire.
+         */
+        GetSecretValueResponse response = clientV2.getSecretValue(secretWithPartialArn);
         assertEquals("arn:aws:secretsmanager:us-east-1:999936977227:secret:partialarn-43lYMk", response.getSecretId());
         assertEquals("partialarnid", response.getVersionId());
         assertTrue(response.getVersionStage().contains(CURRENT_LABEL));
         assertEquals("secretValue", response.getSecretValue().getSecretString());
-    }
-
-    private GetSecretValueResponse getSecretValueOnceDownloaded(GreengrassCoreIPCClientV2 clientV2,
-            software.amazon.awssdk.aws.greengrass.model.GetSecretValueRequest request) throws Exception {
-        long deadline = System.currentTimeMillis() + 30_000;
-        while (true) {
-            try {
-                return clientV2.getSecretValue(request);
-            } catch (ResourceNotFoundError e) {
-                if (System.currentTimeMillis() >= deadline) {
-                    throw e;
-                }
-                Thread.sleep(100);
-            }
-        }
     }
 
     @Test
